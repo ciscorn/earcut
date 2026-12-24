@@ -54,6 +54,55 @@ fn test_invalid_line() {
 }
 
 #[test]
+fn empty_or_collapsed_outer_ring_clears_previous_output() {
+    let mut earcut = Earcut::new();
+    let mut triangles = Vec::<u32>::new();
+    let triangle = [[0., 0.], [1., 0.], [0., 1.]];
+    let collapsed = [[1., 1.]; 161];
+    for (vertices, holes) in [
+        (&triangle[..], &[0u32][..]),
+        (&collapsed[..3], &[]),
+        (&collapsed[..], &[]),
+    ] {
+        earcut.earcut_slice(&triangle, &[], &mut triangles);
+        assert_eq!(triangles.len(), 3);
+        earcut.earcut_slice(vertices, holes, &mut triangles);
+        assert!(triangles.is_empty());
+        assert_eq!(earcut.last_deviation(), 0.);
+    }
+}
+
+#[test]
+#[allow(deprecated)]
+fn legacy_earcut_impl_retains_buffered_vertices() {
+    let mut earcut = Earcut::new();
+    let mut expected = Vec::<u32>::new();
+    earcut.earcut([[0., 0.], [2., 0.], [2., 2.], [0., 2.]], &[], &mut expected);
+    assert_eq!(expected.len(), 6);
+    for _ in 0..2 {
+        let mut triangles = Vec::new();
+        earcut.earcut_impl(&[] as &[u32], &mut triangles);
+        assert_eq!(triangles, expected);
+    }
+}
+
+#[test]
+fn nan_steiner_points_do_not_displace_a_valid_point() {
+    let mut earcut = Earcut::new();
+    let mut data = vec![[0., 0.], [10., 0.], [0., 10.], [2., 2.]];
+    let mut expected = Vec::new();
+    earcut.earcut_slice(&data, &[3u32], &mut expected);
+    assert!(expected.contains(&3));
+    for point in [[f64::NAN, 2.], [2., f64::NAN]] {
+        data.push(point);
+        let mut triangles = Vec::new();
+        earcut.earcut_slice(&data, &[3u32, 4], &mut triangles);
+        assert_eq!(triangles, expected);
+        data.pop();
+    }
+}
+
+#[test]
 fn test_invalid_empty_hole() {
     let mut earcut = Earcut::new();
     let data = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0]];
@@ -500,6 +549,24 @@ fn test_deviation_rejects_missing_output_f32() {
 
     let thin = [[0.0_f32, 0.0], [1.0, 0.0], [1.0, 1e-8], [0.0, 1e-8]];
     assert_eq!(deviation(thin, no_holes, empty), 1.0);
+}
+
+#[test]
+fn twice_wound_ring_rebuilds_reflex_index() {
+    // Each turn is initially convex. Clipping a fan eventually brings two
+    // copies of the same vertex together, invalidating the convex shortcut.
+    for n in [12, 82] {
+        let ring: Vec<_> = (0..n).map(|x| [x, x * x]).collect();
+        let data = ring.repeat(2);
+        let floats: Vec<_> = data.iter().map(|p| p.map(f64::from)).collect();
+        let mut int_indices = Vec::<u32>::new();
+        let mut float_indices = Vec::<u32>::new();
+        EarcutI32::new().earcut_slice(&data, &[], &mut int_indices);
+        Earcut::new().earcut_slice(&floats, &[], &mut float_indices);
+        assert_eq!(int_indices, float_indices);
+        assert_eq!(int_deviation(data, &[], &int_indices), 0);
+        assert_eq!(deviation(floats, &[], &float_indices), 0.0);
+    }
 }
 
 #[test]

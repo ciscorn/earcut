@@ -2795,6 +2795,67 @@ fn refine_edge_is_legal<T: Float>(a: [T; 2], b: [T; 2], c: [T; 2], p: [T; 2]) ->
 }
 
 #[test]
+fn non_finite_vertex_survives_reflex_index_rebuild() {
+    for hashed in [false, true] {
+        let mut nodes = alloc::vec![Node::new(0, [0.0; 2])];
+        let a = insert_node(&mut nodes, 0, [0., 0.], None);
+        let p = insert_node(&mut nodes, 1, [f64::INFINITY, 3.], Some(a));
+        let b = insert_node(&mut nodes, 2, [0., 4.], Some(p));
+        let c = insert_node(&mut nodes, 3, [-2., 2.], Some(b));
+        let d = insert_node(&mut nodes, 4, [-2., 1.], Some(c));
+        let nodes = nodes.as_mut_slice();
+        let mut index = ReflexBlockIndex::new();
+        let mut witnesses = Vec::new();
+        let mut build = |index: &mut ReflexBlockIndex<f64>, nodes: &mut [Node<f64>]| {
+            if hashed {
+                index.build(
+                    nodes,
+                    a,
+                    -2.,
+                    0.,
+                    1.,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut witnesses,
+                )
+            } else {
+                index.build_flat(nodes, a, &mut witnesses)
+            }
+        };
+        assert!(build(&mut index, nodes));
+        // Clipping B changes P's signed area from -infinity to NaN.
+        remove_node(nodes, p, c);
+        if hashed {
+            index.refresh_vertex(nodes, p, -2., 0., 1.);
+        } else {
+            index.refresh_vertex_flat(nodes, p);
+        }
+        assert_eq!(index.non_finite, [p]);
+        assert!(index.coords.is_empty());
+        assert!(!build(&mut index, nodes));
+        assert_eq!(index.non_finite, [p]);
+        let (a, c, d) = (node!(nodes, a), node!(nodes, c), node!(nodes, d));
+        let blocker = if hashed {
+            index.find_blocker(nodes, a, c, d, -2., 0., 1.)
+        } else {
+            index.find_blocker_flat(nodes, a, c, d)
+        };
+        assert_eq!(blocker, None);
+    }
+}
+
+#[test]
+fn refiner_discards_stale_edges_when_generation_wraps() {
+    let mut refiner = Refiner::default();
+    refiner.prepare(12);
+    refiner.hash_stamp.fill(1);
+    refiner.generation = u32::MAX;
+    refiner.prepare(6);
+    assert_eq!(refiner.generation, 1);
+    assert!(refiner.hash_stamp.iter().all(|&stamp| stamp == 0));
+}
+
+#[test]
 fn bbox_mask_only_includes_live_points_on_or_inside_bounds() {
     let mut coords = [[0, 0]; REFLEX_BLOCK_SIZE];
     coords[..6].copy_from_slice(&[[-1, 0], [0, -1], [2, 0], [0, 2], [0, 1], [1, 0]]);
