@@ -2071,3 +2071,266 @@ mod tests {
         assert_eq!(deviation(data, &[] as &[u32], &triangles), 0);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn assume_in_domain(p: [i32; 2]) {
+        kani::assume(p[0] >= -MAX_ABS_COORD && p[0] <= MAX_ABS_COORD);
+        kani::assume(p[1] >= -MAX_ABS_COORD && p[1] <= MAX_ABS_COORD);
+    }
+
+    #[kani::proof]
+    fn verify_shift_for_z_order_fits_15_bits() {
+        let min_v: i32 = kani::any();
+        let max_v: i32 = kani::any();
+        let v: i32 = kani::any();
+        kani::assume(min_v <= v && v <= max_v);
+
+        let range = i64::from(max_v) - i64::from(min_v);
+        let shift = shift_for_z_order(range);
+        let shifted = (i64::from(v) - i64::from(min_v)) >> shift;
+        assert!((0..=0x7FFF).contains(&shifted));
+    }
+
+    #[kani::proof]
+    fn verify_z_order_monotonic_and_non_negative() {
+        let min_x: i32 = kani::any();
+        let max_x: i32 = kani::any();
+        let min_y: i32 = kani::any();
+        let max_y: i32 = kani::any();
+        kani::assume(min_x <= max_x && min_y <= max_y);
+
+        let p: [i32; 2] = kani::any();
+        let q: [i32; 2] = kani::any();
+        kani::assume(min_x <= p[0] && p[0] <= q[0] && q[0] <= max_x);
+        kani::assume(min_y <= p[1] && p[1] <= q[1] && q[1] <= max_y);
+
+        let range_x = i64::from(max_x) - i64::from(min_x);
+        let range_y = i64::from(max_y) - i64::from(min_y);
+        let shift = shift_for_z_order(range_x.max(range_y));
+
+        let zp = z_order(p, min_x, min_y, shift);
+        let zq = z_order(q, min_x, min_y, shift);
+        assert!(zp >= 0);
+        assert!(zq >= 0);
+        assert!(zp <= zq);
+    }
+
+    #[kani::proof]
+    fn verify_use_small_path_no_overflow() {
+        let min_x: i32 = kani::any();
+        let max_x: i32 = kani::any();
+        let min_y: i32 = kani::any();
+        let max_y: i32 = kani::any();
+        kani::assume(min_x <= max_x && min_y <= max_y);
+
+        let range_x = i64::from(max_x) - i64::from(min_x);
+        let range_y = i64::from(max_y) - i64::from(min_y);
+        if use_small_path(range_x, range_y) {
+            assert!(range_x >= 0 && range_x <= i64::from(i32::MAX));
+            assert!(range_y >= 0 && range_y <= i64::from(i32::MAX));
+            assert!(range_x * range_y <= i64::from(i32::MAX));
+        }
+    }
+
+    #[kani::proof]
+    fn verify_small_area_matches_i64() {
+        let p: [i32; 2] = kani::any();
+        let q: [i32; 2] = kani::any();
+        let r: [i32; 2] = kani::any();
+        assume_in_domain(p);
+        assume_in_domain(q);
+        assume_in_domain(r);
+
+        // Guaranteed by `use_small_path(range_x, range_y)` via `|dx| * |dy| <= range_x * range_y <= i32::MAX`.
+        let lhs64 = (i64::from(q[1]) - i64::from(p[1])) * (i64::from(r[0]) - i64::from(q[0]));
+        let rhs64 = (i64::from(q[0]) - i64::from(p[0])) * (i64::from(r[1]) - i64::from(q[1]));
+        kani::assume(lhs64.abs() <= i64::from(i32::MAX));
+        kani::assume(rhs64.abs() <= i64::from(i32::MAX));
+
+        assert_eq!(small_area_non_negative(p, q, r), lhs64 >= rhs64);
+    }
+
+    fn assume_in_box(p: [i32; 2], min_x: i32, max_x: i32, min_y: i32, max_y: i32) {
+        kani::assume(min_x <= p[0] && p[0] <= max_x);
+        kani::assume(min_y <= p[1] && p[1] <= max_y);
+    }
+
+    #[kani::proof]
+    fn verify_small_point_in_triangle_matches_exact() {
+        let min_x: i32 = kani::any();
+        let min_y: i32 = kani::any();
+        assume_in_domain([min_x, min_y]);
+        let max_x = (i64::from(min_x) + 46_340).min(i64::from(MAX_ABS_COORD)) as i32;
+        let max_y = (i64::from(min_y) + 46_340).min(i64::from(MAX_ABS_COORD)) as i32;
+
+        let a: [i32; 2] = kani::any();
+        let b: [i32; 2] = kani::any();
+        let c: [i32; 2] = kani::any();
+        let p: [i32; 2] = kani::any();
+        assume_in_box(a, min_x, max_x, min_y, max_y);
+        assume_in_box(b, min_x, max_x, min_y, max_y);
+        assume_in_box(c, min_x, max_x, min_y, max_y);
+        assume_in_box(p, min_x, max_x, min_y, max_y);
+
+        assert_eq!(
+            small_point_in_triangle(a, b, c, p),
+            point_in_triangle(a, b, c, p)
+        );
+    }
+
+    #[kani::proof]
+    fn verify_orient_i32_no_overflow() {
+        let a: [i32; 2] = kani::any();
+        let b: [i32; 2] = kani::any();
+        let p: [i32; 2] = kani::any();
+        assume_in_domain(a);
+        assume_in_domain(b);
+        assume_in_domain(p);
+
+        let o = orient_i32(a, b, p);
+        let _area = -o;
+    }
+
+    #[kani::proof]
+    fn verify_point_in_triangle_no_overflow() {
+        let a: [i32; 2] = kani::any();
+        let b: [i32; 2] = kani::any();
+        let c: [i32; 2] = kani::any();
+        let p: [i32; 2] = kani::any();
+        assume_in_domain(a);
+        assume_in_domain(b);
+        assume_in_domain(c);
+        assume_in_domain(p);
+
+        let _ = point_in_triangle(a, b, c, p);
+    }
+
+    #[kani::proof]
+    fn verify_middle_inside_step_no_overflow() {
+        let a: [i32; 2] = kani::any();
+        let b: [i32; 2] = kani::any();
+        let p: [i32; 2] = kani::any();
+        let p_next: [i32; 2] = kani::any();
+        assume_in_domain(a);
+        assume_in_domain(b);
+        assume_in_domain(p);
+        assume_in_domain(p_next);
+        kani::assume(p_next[1] != p[1]);
+
+        let two_px = i64::from(a[0]) + i64::from(b[0]);
+        let two_py = i64::from(a[1]) + i64::from(b[1]);
+        let py_doubled = i64::from(p[1]) * 2;
+        let dy = i64::from(p_next[1]) - i64::from(p[1]);
+        let dx = i64::from(p_next[0]) - i64::from(p[0]);
+        let lhs = (two_px - i64::from(p[0]) * 2) * dy;
+        let rhs = dx * (two_py - py_doubled);
+        let _ = if dy > 0 { lhs < rhs } else { lhs > rhs };
+    }
+
+    #[kani::proof]
+    fn verify_aux_predicates_no_overflow() {
+        let a: [i32; 2] = kani::any();
+        let b: [i32; 2] = kani::any();
+        let c: [i32; 2] = kani::any();
+        let d: [i32; 2] = kani::any();
+        assume_in_domain(a);
+        assume_in_domain(b);
+        assume_in_domain(c);
+        assume_in_domain(d);
+
+        // `heal_bridge` dot product
+        let _dot = (i64::from(a[0]) - i64::from(b[0])) * (i64::from(c[0]) - i64::from(b[0]))
+            + (i64::from(a[1]) - i64::from(b[1])) * (i64::from(c[1]) - i64::from(b[1]));
+
+        // `eliminate_holes` slope comparison
+        let ady = i64::from(b[1]) - i64::from(a[1]);
+        let adx = i64::from(b[0]) - i64::from(a[0]);
+        let bdy = i64::from(d[1]) - i64::from(c[1]);
+        let bdx = i64::from(d[0]) - i64::from(c[0]);
+        let _slope_cmp = (ady * bdx).cmp(&(bdy * adx));
+
+        // `find_hole_bridge` tangent comparison
+        let abs_dy1 = i64::from(a[1]).abs_diff(i64::from(b[1])) as i64;
+        let dx1 = i64::from(a[0]) - i64::from(b[0]);
+        let abs_dy2 = i64::from(a[1]).abs_diff(i64::from(c[1])) as i64;
+        let dx2 = i64::from(a[0]) - i64::from(c[0]);
+        let _tan_cmp = (abs_dy1 * dx2).cmp(&(abs_dy2 * dx1));
+
+        // `deviation` single triangle area term
+        let v = (i64::from(a[0]) - i64::from(c[0])) * (i64::from(b[1]) - i64::from(a[1]))
+            - (i64::from(a[0]) - i64::from(b[0])) * (i64::from(c[1]) - i64::from(a[1]));
+        let _abs_v = v.abs();
+    }
+
+    #[kani::proof]
+    fn verify_ray_intersection_x_no_overflow() {
+        let p: [i32; 2] = kani::any();
+        let next: [i32; 2] = kani::any();
+        let y: i32 = kani::any();
+        assume_in_domain(p);
+        assume_in_domain(next);
+        kani::assume(y >= -MAX_ABS_COORD && y <= MAX_ABS_COORD);
+        kani::assume(y <= p[1] && y >= next[1] && next[1] != p[1]);
+
+        let (_num, den) = ray_intersection_x(p, next, y);
+        assert!(den > 0);
+        assert!(den <= 2 * i64::from(MAX_ABS_COORD));
+    }
+
+    #[kani::proof]
+    fn verify_ray_intersection_comparison_no_overflow() {
+        let max_coord = i64::from(MAX_ABS_COORD);
+        let max_den = 2 * max_coord;
+        let d1: i64 = kani::any();
+        let d2: i64 = kani::any();
+        let n1: i64 = kani::any();
+        let n2: i64 = kani::any();
+        let hx: i32 = kani::any();
+        kani::assume(1 <= d1 && d1 <= max_den);
+        kani::assume(1 <= d2 && d2 <= max_den);
+        // Any convex combination of endpoints in [-MAX_ABS_COORD, MAX_ABS_COORD]
+        // satisfies |num| <= MAX_ABS_COORD * den <= 2 * MAX_ABS_COORD^2.
+        let max_num = max_coord * max_den;
+        kani::assume(-max_num <= n1 && n1 <= max_num);
+        kani::assume(-max_num <= n2 && n2 <= max_num);
+        kani::assume(-MAX_ABS_COORD <= hx && hx <= MAX_ABS_COORD);
+
+        let _hx_scaled = i64::from(hx) * d1;
+        let _cmp = n1 * d2 > n2 * d1;
+    }
+
+    #[kani::proof]
+    fn verify_point_in_bridge_triangle_no_overflow() {
+        let max_coord = i64::from(MAX_ABS_COORD);
+        let max_den = 2 * max_coord;
+        let max_num = max_coord * max_den;
+        let den: i64 = kani::any();
+        let num: i64 = kani::any();
+        kani::assume(1 <= den && den <= max_den);
+        kani::assume(-max_num <= num && num <= max_num);
+
+        let hole: [i32; 2] = kani::any();
+        let bridge: [i32; 2] = kani::any();
+        let p: [i32; 2] = kani::any();
+        assume_in_domain(hole);
+        assume_in_domain(bridge);
+        assume_in_domain(p);
+
+        let _ = point_in_bridge_triangle(hole, bridge, num, den, p);
+    }
+
+    #[kani::proof]
+    fn verify_node_offset_alignment_and_roundtrip() {
+        let stride = core::mem::size_of::<Node>();
+        let index: usize = kani::any();
+        kani::assume(index > 0 && index <= u32::MAX as usize / stride);
+
+        let off = node_offset::<Node>(index);
+        let bytes = off.get() as usize;
+        assert!(bytes.is_multiple_of(stride));
+        assert_eq!(bytes / stride, index);
+    }
+}
