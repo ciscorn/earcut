@@ -25,7 +25,7 @@ Time per iteration (smaller is better). Measured on a MacBook Pro (M4 Pro).
 | bad_hole | 1.50 µs | 1.01 µs | 1.18 µs |
 | building | 192 ns | 86.9 ns | 120 ns |
 | degenerate | 92.1 ns | 26.0 ns | 32.1 ns |
-| dude | 2.91 µs | 3.23 µs | — |
+| dude | 2.91 µs | 3.23 µs | (float coords) |
 | empty_square | 176 ns | 46.3 ns | 48.5 ns |
 | water | 131 µs | 110 µs | 119 µs |
 | water2 | 106 µs | 75.2 µs | 89.2 µs |
@@ -37,7 +37,7 @@ Time per iteration (smaller is better). Measured on a MacBook Pro (M4 Pro).
 | water_huge3 | 16.7 ms | 4.63 ms | 4.49 ms |
 | MVT corpus | 195 ms | 142 ms | 132 ms |
 
-Public APIs: Rust reuses buffers; C++ allocates per call. `dude` uses non-integer coordinates and is excluded from `EarcutI32`.
+Public APIs: Rust reuses buffers; C++ allocates per call.
 
 ## Demo
 
