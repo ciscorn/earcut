@@ -17,12 +17,13 @@ permissions:
 jobs:
   kani:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: model-checking/kani-github-action@v1
         with:
           kani-version: '0.69.0'
-          args: '--harness node_proofs --output-format terse'
+          args: '-j --output-format terse'
 
   miri:
     runs-on: ubuntu-latest
