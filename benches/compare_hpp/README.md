@@ -4,7 +4,8 @@ Run with a local earcut.hpp checkout and a C++17 compiler:
 
 ```sh
 cargo fetch --manifest-path benches/compare_hpp/Cargo.toml
-python3 benches/compare_hpp/run.py /path/to/earcut.hpp --machine "CPU model"
+python3 benches/compare_hpp/run.py /path/to/earcut.hpp --machine "CPU model" \
+    --processes 3 --samples 11 --sample-ms 100 --modes f64 cpp_once i32
 ```
 
 Both implementations receive the same prebuilt geometry. Rust uses the public
@@ -21,9 +22,7 @@ Raw logs and source snapshots go under `target/hpp-comparison/`, or the director
 specified by `--output`. Use `--cases` and `--modes` to narrow a run, and
 `--case-sample-ms CASE=MS` to extend individual samples.
 
-`results-m4-pro.json` contains the public-API comparison (`f64`, `i32`, and
-`cpp_once`) used in the project README, including power-state metadata and
-source hashes.
+The project README uses `results-m4-pro.json` and `results-m4-pro.mvt.json`.
 
 The other result files preserve earlier experiments. In particular,
 `results-m4-pro.internal-reuse.json` and the earlier archives include C++ internal

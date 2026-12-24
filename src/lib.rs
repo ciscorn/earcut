@@ -147,6 +147,20 @@ const REFLEX_BLOCK_SHIFT: usize = 4;
 const REFLEX_BLOCK_SIZE: usize = 1 << REFLEX_BLOCK_SHIFT;
 const NOT_IN_REFLEX_INDEX: i32 = -1;
 
+// Separate the fixed-width comparisons from the early exit in find_blocker
+// so LLVM can vectorize them. Only the live prefix of each block is valid.
+#[inline(always)]
+fn bbox_mask<T: Copy + PartialOrd>(coords: &[[T; 2]], [x0, y0, x1, y1]: [T; 4], len: u32) -> u32 {
+    const { assert!(REFLEX_BLOCK_SIZE < u32::BITS as usize) };
+    debug_assert_eq!(coords.len(), REFLEX_BLOCK_SIZE);
+    let mut mask = 0;
+    for (k, &[x, y]) in coords.iter().enumerate() {
+        let inside = (x >= x0) & (x <= x1) & (y >= y0) & (y <= y1);
+        mask |= (inside as u32) << k;
+    }
+    mask & ((1 << len) - 1)
+}
+
 #[inline(always)]
 fn overflow_tag(idx: usize) -> i32 {
     -(idx as i32) - 2
@@ -626,11 +640,13 @@ impl<T: Float> ReflexBlockIndex<T> {
                 let [bx0, by0, bx1, by1] = block.bbox;
                 if (bx1 >= x0) & (bx0 <= x1) & (by1 >= y0) & (by0 <= y1) {
                     let base = (start_blk + offset) << REFLEX_BLOCK_SHIFT;
-                    let end = base + block.len as usize;
-                    for (k, &xy) in self.coords[base..end].iter().enumerate() {
-                        if ((xy[0] >= x0) & (xy[0] <= x1) & (xy[1] >= y0) & (xy[1] <= y1))
-                            && point_in_triangle_except_first(a_xy, b_xy, c_xy, xy)
-                        {
+                    let coords = &self.coords[base..base + REFLEX_BLOCK_SIZE];
+                    let mut mask = bbox_mask(coords, [x0, y0, x1, y1], block.len);
+                    while mask != 0 {
+                        let k = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let xy = coords[k];
+                        if point_in_triangle_except_first(a_xy, b_xy, c_xy, xy) {
                             let n_i = self.node_offs[base + k];
                             let n = node!(nodes, n_i);
                             if !ptr::eq(n, c)
@@ -2776,6 +2792,18 @@ fn refine_edge_is_legal<T: Float>(a: [T; 2], b: [T; 2], c: [T; 2], p: [T; 2]) ->
         return true;
     }
     determinant <= limit
+}
+
+#[test]
+fn bbox_mask_only_includes_live_points_on_or_inside_bounds() {
+    let mut coords = [[0, 0]; REFLEX_BLOCK_SIZE];
+    coords[..6].copy_from_slice(&[[-1, 0], [0, -1], [2, 0], [0, 2], [0, 1], [1, 0]]);
+    for len in 0..=REFLEX_BLOCK_SIZE {
+        let mask = bbox_mask(&coords, [0, 0, 1, 1], len as u32);
+        for k in 0..REFLEX_BLOCK_SIZE {
+            assert_eq!(mask & (1 << k) != 0, (4..len).contains(&k));
+        }
+    }
 }
 
 // Run in isolation with cargo +nightly miri test --lib -- node_link_aliasing --exact
