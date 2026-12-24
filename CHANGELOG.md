@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.13](https://github.com/georust/earcut/compare/v0.4.12...v0.4.13) - 2026-12-24
+
+### Added
+
+- sync with mapbox/earcut 3.3.0 ([#49](https://github.com/georust/earcut/pull/49))
+
+### Other
+
+- enable auto-vectorization of reflex block bounding box checks ([#56](https://github.com/georust/earcut/pull/56))
+- simplify dude i32 benchmark note to (float coords) ([#55](https://github.com/georust/earcut/pull/55))
+- speed up ear clipping with reflex block index and witness caching ([#54](https://github.com/georust/earcut/pull/54))
+- remove last_deviation() from README highlights ([#53](https://github.com/georust/earcut/pull/53))
+- add Kani verification harnesses for integer predicates ([#52](https://github.com/georust/earcut/pull/52))
+- check node access with Kani and Miri ([#50](https://github.com/georust/earcut/pull/50))
+
 ### Added
 
 - `Earcut::last_deviation()` and `EarcutI32::last_deviation()` report the area difference from the most recent triangulation.
