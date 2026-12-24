@@ -61,6 +61,9 @@ fn test_fixture(rings: &[&[[f64; 2]]], num_triangles: usize, expected_deviation:
         )
     };
     assert!(f_deviation <= expected_deviation);
+    if !triangles.is_empty() {
+        assert!((earcut.last_deviation() - f_deviation).abs() <= 1e-12 * (1.0 + f_deviation));
+    }
 
     check_int_fixture_if_applicable(&fixture, triangles.len(), f_deviation);
 }
@@ -71,7 +74,8 @@ fn check_int_fixture_if_applicable(fixture: &Fixture, f_triangle_indices: usize,
     };
 
     let mut i32_triangles = vec![];
-    EarcutI32::new().earcut(
+    let mut earcut = EarcutI32::new();
+    earcut.earcut(
         data_i32.iter().copied(),
         &fixture.hole_indices,
         &mut i32_triangles,
@@ -89,6 +93,7 @@ fn check_int_fixture_if_applicable(fixture: &Fixture, f_triangle_indices: usize,
         &i32_triangles,
     );
     let polygon_area = polygon_area2(&data_i32, &fixture.hole_indices);
+    assert_eq!(earcut.last_deviation(), i_abs_dev);
     assert!(
         polygon_area >= 0,
         "holes exceeded outer ring area: {polygon_area}"
@@ -137,7 +142,8 @@ fn fixture_rotations_preserve_exact_coverage() {
             };
 
             let mut triangles = Vec::new();
-            Earcut::new().earcut(
+            let mut earcut = Earcut::new();
+            earcut.earcut(
                 rotated.data_f.iter().copied(),
                 &rotated.hole_indices,
                 &mut triangles,
@@ -148,6 +154,7 @@ fn fixture_rotations_preserve_exact_coverage() {
                 &triangles,
             );
             assert_eq!(deviation, 0.0, "{name}, quarter turn {quarter_turns}",);
+            assert_eq!(earcut.last_deviation(), deviation);
             check_int_fixture_if_applicable(&rotated, triangles.len(), deviation);
         }
     }

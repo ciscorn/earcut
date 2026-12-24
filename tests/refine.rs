@@ -324,6 +324,7 @@ fn mvt_corpus_has_exact_triangulations_and_refined_quality() {
             point
         }));
         int_earcut.earcut(vertices_i32.iter().copied(), holes, &mut int_triangles);
+        assert_eq!(int_earcut.last_deviation(), 0, "polygon {polygon_index}");
         assert_eq!(
             int_deviation(vertices_i32.iter().copied(), holes, &int_triangles),
             0,
@@ -333,10 +334,9 @@ fn mvt_corpus_has_exact_triangulations_and_refined_quality() {
         earcut.earcut(vertices.iter().copied(), holes, &mut triangles);
         let triangle_indices = triangles.len();
         base_perimeter += triangle_perimeter(&triangles, vertices);
-        base_deviation.record(
-            polygon_index,
-            deviation(vertices.iter().copied(), holes, &triangles),
-        );
+        let dev = deviation(vertices.iter().copied(), holes, &triangles);
+        assert_eq!(earcut.last_deviation(), dev, "polygon {polygon_index}");
+        base_deviation.record(polygon_index, dev);
 
         refiner.refine(&mut triangles, vertices);
         refined_perimeter += triangle_perimeter(&triangles, vertices);

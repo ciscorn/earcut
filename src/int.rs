@@ -568,7 +568,7 @@ fn earcut_linked<N: Index>(
     sort_queue: &mut Vec<(i32, NodeOffset)>,
     sort_scratch: &mut Vec<(i32, NodeOffset)>,
     split_stack: &mut Vec<NodeOffset>,
-) {
+) -> i64 {
     if shift != NO_HASH {
         earcut_linked_impl::<N, true>(
             nodes,
@@ -581,7 +581,7 @@ fn earcut_linked<N: Index>(
             sort_queue,
             sort_scratch,
             split_stack,
-        );
+        )
     } else {
         earcut_linked_impl::<N, false>(
             nodes,
@@ -594,7 +594,7 @@ fn earcut_linked<N: Index>(
             sort_queue,
             sort_scratch,
             split_stack,
-        );
+        )
     }
 }
 
@@ -610,7 +610,7 @@ fn earcut_linked_impl<N: Index, const HASHED: bool>(
     sort_queue: &mut Vec<(i32, NodeOffset)>,
     sort_scratch: &mut Vec<(i32, NodeOffset)>,
     split_stack: &mut Vec<NodeOffset>,
-) {
+) -> i64 {
     let mut ear_i = ear_i;
 
     // interlink polygon nodes in z-order
@@ -618,6 +618,7 @@ fn earcut_linked_impl<N: Index, const HASHED: bool>(
         index_curve(nodes, ear_i, min_x, min_y, shift, sort_queue, sort_scratch);
     }
 
+    let mut sum = 0;
     let mut stop_i = ear_i;
     let mut cured = false;
     // a strictly convex ring has no vertex that could block an ear, so skip the point
@@ -632,17 +633,20 @@ fn earcut_linked_impl<N: Index, const HASHED: bool>(
         }
         let ni = ear.next_i;
 
-        let (is_ear, prev, next) = if HASHED && convex {
-            let (a, c) = (node!(nodes, ear.prev_i), node!(nodes, ear.next_i));
-            (area(a, ear, c) < 0, a, c)
-        } else if HASHED {
-            is_ear_hashed(nodes, ear, min_x, min_y, shift)
-        } else if small_path {
-            is_ear_small(nodes, ear)
-        } else {
-            is_ear(nodes, ear)
-        };
-        if is_ear {
+        let prev = node!(nodes, ear.prev_i);
+        let next = node!(nodes, ni);
+        let ear_area = area(prev, ear, next);
+        if ear_area < 0
+            && (convex
+                || if HASHED {
+                    is_ear_hashed(nodes, prev, ear, next, min_x, min_y, shift)
+                } else if small_path {
+                    is_ear_small(nodes, prev, ear, next)
+                } else {
+                    is_ear(nodes, prev, ear, next)
+                })
+        {
+            sum -= ear_area;
             let next_i = next.index();
             let next_node_i = ear.next_i;
 
@@ -670,7 +674,7 @@ fn earcut_linked_impl<N: Index, const HASHED: bool>(
             }
 
             if !cured {
-                ear_i = cure_local_intersections::<N>(nodes, ear_i, triangles);
+                ear_i = cure_local_intersections::<N>(nodes, ear_i, triangles, &mut sum);
                 stop_i = ear_i;
                 cured = true;
                 continue;
@@ -680,6 +684,7 @@ fn earcut_linked_impl<N: Index, const HASHED: bool>(
             break;
         }
     }
+    sum
 }
 
 /// check whether every vertex of a ring is strictly convex
@@ -696,19 +701,9 @@ fn is_convex(nodes: &[Node], start_i: NodeOffset) -> bool {
         }
     }
 }
-/// check whether a polygon node forms a valid ear with adjacent nodes
-fn is_ear<'a>(nodes: &'a [Node], ear: &'a Node) -> (bool, &'a Node, &'a Node) {
-    let b = ear;
-    let a = node!(nodes, b.prev_i);
-    let c = node!(nodes, b.next_i);
 
-    if area(a, b, c) >= 0 {
-        // reflex, can't be an ear
-        return (false, a, c);
-    }
-
-    // now make sure we don't have other points inside the potential ear
-
+/// Returns true if no other vertex blocks this convex ear.
+fn is_ear(nodes: &[Node], a: &Node, b: &Node, c: &Node) -> bool {
     // triangle bbox
     let x0 = a.xy[0].min(b.xy[0].min(c.xy[0]));
     let y0 = a.xy[1].min(b.xy[1].min(c.xy[1]));
@@ -723,27 +718,19 @@ fn is_ear<'a>(nodes: &'a [Node], ear: &'a Node) -> (bool, &'a Node, &'a Node) {
             && point_in_triangle_except_first(a.xy, b.xy, c.xy, p.xy)
             && area(p_prev, p, p_next) >= 0
         {
-            return (false, a, c);
+            return false;
         }
         (p_prev, p) = (p, p_next);
     }
-    (true, a, c)
+    true
 }
 
 /// Exact small-polygon fast path for integer types that can prove narrow arithmetic is safe.
-fn is_ear_small<'a>(nodes: &'a [Node], ear: &'a Node) -> (bool, &'a Node, &'a Node) {
-    let b = ear;
+fn is_ear_small(nodes: &[Node], a: &Node, b: &Node, c: &Node) -> bool {
     let a_i = b.prev_i;
-    let c_i = b.next_i;
-    let a = node!(nodes, a_i);
-    let c = node!(nodes, c_i);
     let a_xy = a.xy;
     let b_xy = b.xy;
     let c_xy = c.xy;
-
-    if small_area_non_negative(a_xy, b_xy, c_xy) {
-        return (false, a, c);
-    }
 
     let x0 = a_xy[0].min(b_xy[0].min(c_xy[0]));
     let y0 = a_xy[1].min(b_xy[1].min(c_xy[1]));
@@ -762,30 +749,23 @@ fn is_ear_small<'a>(nodes: &'a [Node], ear: &'a Node) -> (bool, &'a Node, &'a No
             && small_area_non_negative(p_prev_xy, p_xy, p_next_xy)
             && small_point_in_triangle(a_xy, b_xy, c_xy, p_xy)
         {
-            return (false, a, c);
+            return false;
         }
         p_prev_xy = p_xy;
         p_i = p_next_i;
     }
-    (true, a, c)
+    true
 }
 
-fn is_ear_hashed<'a>(
-    nodes: &'a [Node],
-    ear: &'a Node,
+fn is_ear_hashed(
+    nodes: &[Node],
+    a: &Node,
+    b: &Node,
+    c: &Node,
     min_x: i32,
     min_y: i32,
     shift: u32,
-) -> (bool, &'a Node, &'a Node) {
-    let b = ear;
-    let a = node!(nodes, b.prev_i);
-    let c = node!(nodes, b.next_i);
-
-    if area(a, b, c) >= 0 {
-        // reflex, can't be an ear
-        return (false, a, c);
-    }
-
+) -> bool {
     // triangle bbox
     let xy_min = [
         a.xy[0].min(b.xy[0].min(c.xy[0])),
@@ -807,8 +787,8 @@ fn is_ear_hashed<'a>(
     //
     // Unlike the float version, we keep the bbox prefilter: the i32 comparisons are
     // cheaper than i64 multiplications.
-    let mut o_n = ear.next_z_i.map(|i| node!(nodes, i));
-    let mut o_p = ear.prev_z_i.map(|i| node!(nodes, i));
+    let mut o_n = b.next_z_i.map(|i| node!(nodes, i));
+    let mut o_p = b.prev_z_i.map(|i| node!(nodes, i));
     while let (Some(n), Some(p)) = (o_n, o_p) {
         if n.z > max_z || p.z < min_z {
             break;
@@ -821,7 +801,7 @@ fn is_ear_hashed<'a>(
             && point_in_triangle_except_first(a.xy, b.xy, c.xy, n.xy)
             && area(node!(nodes, n.prev_i), n, node!(nodes, n.next_i)) >= 0
         {
-            return (false, a, c);
+            return false;
         }
         if ((p.xy[0] >= xy_min[0])
             & (p.xy[0] <= xy_max[0])
@@ -831,7 +811,7 @@ fn is_ear_hashed<'a>(
             && point_in_triangle_except_first(a.xy, b.xy, c.xy, p.xy)
             && area(node!(nodes, p.prev_i), p, node!(nodes, p.next_i)) >= 0
         {
-            return (false, a, c);
+            return false;
         }
         o_n = n.next_z_i.map(|i| node!(nodes, i));
         o_p = p.prev_z_i.map(|i| node!(nodes, i));
@@ -850,7 +830,7 @@ fn is_ear_hashed<'a>(
             && point_in_triangle_except_first(a.xy, b.xy, c.xy, n.xy)
             && area(node!(nodes, n.prev_i), n, node!(nodes, n.next_i)) >= 0
         {
-            return (false, a, c);
+            return false;
         }
         o_n = n.next_z_i.map(|i| node!(nodes, i));
     }
@@ -868,12 +848,12 @@ fn is_ear_hashed<'a>(
             && point_in_triangle_except_first(a.xy, b.xy, c.xy, p.xy)
             && area(node!(nodes, p.prev_i), p, node!(nodes, p.next_i)) >= 0
         {
-            return (false, a, c);
+            return false;
         }
         o_p = p.prev_z_i.map(|i| node!(nodes, i));
     }
 
-    (true, a, c)
+    true
 }
 
 /// go through all polygon nodes and cure small local self-intersections
@@ -881,6 +861,7 @@ fn cure_local_intersections<N: Index>(
     nodes: &mut [Node],
     mut start_i: NodeOffset,
     triangles: &mut Vec<N>,
+    sum: &mut i64,
 ) -> NodeOffset {
     let mut p_i = start_i;
     let mut cured = false;
@@ -903,6 +884,7 @@ fn cure_local_intersections<N: Index>(
                 N::from_usize(b.index() as usize),
             ]);
 
+            *sum += area(a, p, b).abs();
             let b_next_i = b.next_i;
             remove_node(nodes, p.link_info());
             let pnl = node!(nodes, p_next_i).link_info();
@@ -1678,15 +1660,9 @@ fn point_in_triangle_except_first(a: [i32; 2], b: [i32; 2], c: [i32; 2], p: [i32
 }
 
 /// signed area of a triangle (twice the geometric area)
-fn area(p: &Node, q: &Node, r: &Node) -> i8 {
-    let (px, py) = (i64::from(p.xy[0]), i64::from(p.xy[1]));
-    let (qx, qy) = (i64::from(q.xy[0]), i64::from(q.xy[1]));
-    let (rx, ry) = (i64::from(r.xy[0]), i64::from(r.xy[1]));
-    match cmp_products(qy - py, rx - qx, qx - px, ry - qy) {
-        Ordering::Less => -1,
-        Ordering::Equal => 0,
-        Ordering::Greater => 1,
-    }
+fn area(p: &Node, q: &Node, r: &Node) -> i64 {
+    // Earcut uses the opposite sign to the standard orientation predicate.
+    -orient_i32(p.xy, q.xy, r.xy)
 }
 
 /// check if two points are equal
@@ -1710,6 +1686,8 @@ pub struct EarcutI32 {
     /// halves of split polygons waiting to be triangulated, so deeply nested
     /// splits don't grow the call stack
     split_stack: Vec<NodeOffset>,
+    rings_area: i64,
+    triangles_area: i64,
     hole_blocks: HoleBlockIndex,
 }
 
@@ -1729,8 +1707,21 @@ impl EarcutI32 {
             sort_queue: Vec::new(),
             sort_scratch: Vec::new(),
             split_stack: Vec::new(),
+            rings_area: 0,
+            triangles_area: 0,
             hole_blocks: HoleBlockIndex::new(),
         }
+    }
+
+    /// Returns the absolute difference between the doubled polygon and triangle
+    /// areas from the last triangulation, in the same units as [`deviation`].
+    ///
+    /// Areas are accumulated during [`earcut`](Self::earcut) or
+    /// [`earcut_slice`](Self::earcut_slice). Each call replaces the previous
+    /// result, initially zero. If the outer ring collapses to one or two
+    /// vertices, holes are ignored. For modified triangles, use [`deviation`].
+    pub fn last_deviation(&self) -> i64 {
+        (self.triangles_area - self.rings_area).abs()
     }
 
     fn reset(&mut self, capacity: usize) {
@@ -1744,7 +1735,7 @@ impl EarcutI32 {
     /// # Compatibility
     ///
     /// The triangulation and index order are not guaranteed to match
-    /// mapbox/earcut (upstream main at `934e54d`). Ties between candidates
+    /// mapbox/earcut 3.3.0. Ties between candidates
     /// for a hole bridge may be resolved differently.
     ///
     /// # Domain
@@ -1789,6 +1780,8 @@ impl EarcutI32 {
         triangles_out: &mut Vec<N>,
     ) {
         triangles_out.clear();
+        self.rings_area = 0;
+        self.triangles_area = 0;
 
         let mut previous_hole = 0;
         for &hole in hole_indices {
@@ -1883,7 +1876,7 @@ impl EarcutI32 {
         self.split_stack.clear();
         let mut start_i = Some(outer_node_i);
         while let Some(ear_i) = start_i {
-            earcut_linked::<N>(
+            let area = earcut_linked(
                 &mut self.nodes,
                 ear_i,
                 triangles_out,
@@ -1895,6 +1888,7 @@ impl EarcutI32 {
                 &mut self.sort_scratch,
                 &mut self.split_stack,
             );
+            self.triangles_area += area;
             start_i = self.split_stack.pop();
         }
     }
@@ -1913,7 +1907,14 @@ impl EarcutI32 {
 
         let mut last_i = None;
         let iter = data.iter().enumerate();
-        if clockwise == (signed_area(data) > 0) {
+        let sum = signed_area(data);
+        // Only the outer ring is requested clockwise.
+        self.rings_area = if clockwise {
+            sum.abs()
+        } else {
+            self.rings_area - sum.abs()
+        };
+        if clockwise == (sum > 0) {
             for (i, &xy) in iter {
                 last_i = Some(insert_node(&mut self.nodes, (start + i) as u32, xy, last_i));
             }

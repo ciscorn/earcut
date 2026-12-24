@@ -373,6 +373,61 @@ fn test_slice_matches_iterator() {
 }
 
 #[test]
+fn last_deviation_tracks_each_triangulation() {
+    let mut float = Earcut::<f64>::new();
+    let mut int = EarcutI32::new();
+    let mut triangles = Vec::<u32>::new();
+    assert_eq!(float.last_deviation(), 0.0);
+    assert_eq!(int.last_deviation(), 0);
+
+    let crossed = [[0, 0], [10, 10], [10, 0], [0, 20]];
+    let square = [[0, 0], [10, 0], [10, 10], [0, 10]];
+    let collapsed = [[0, 0], [1, 1], [0, 0], [1, 0], [1, 1]];
+    let line = [[0, 0], [1, 2], [2, 4], [3, 6]];
+    for (points, holes) in [
+        (&square[..], &[][..]),
+        (&collapsed, &[2][..]),
+        (&[], &[]),
+        (&line, &[]),
+    ] {
+        let crossed_f = crossed.map(|p| p.map(f64::from));
+        float.earcut(crossed_f, &[], &mut triangles);
+        assert!(float.last_deviation() > 0.1);
+        assert_eq!(
+            float.last_deviation(),
+            deviation(crossed_f, &[], &triangles)
+        );
+        int.earcut(crossed, &[], &mut triangles);
+        assert!(int.last_deviation() > 0);
+        assert_eq!(
+            int.last_deviation(),
+            int_deviation(crossed, &[], &triangles)
+        );
+
+        let data: Vec<_> = points.iter().map(|p| p.map(f64::from)).collect();
+        float.earcut_slice(&data, holes, &mut triangles);
+        int.earcut_slice(points, holes, &mut triangles);
+        assert_eq!(float.last_deviation(), 0.0);
+        assert_eq!(int.last_deviation(), 0);
+    }
+}
+
+#[test]
+fn small_polygon_far_from_origin_has_low_deviation() {
+    let data: [[f64; 2]; 12] = core::array::from_fn(|i| {
+        let a = core::f64::consts::TAU * i as f64 / 12.0;
+        let r = if i % 2 == 0 { 1.5e-5 } else { 2e-5 };
+        [-122.4 + r * a.cos(), 37.7 + r * a.sin()]
+    });
+    let mut earcut = Earcut::new();
+    let mut triangles = Vec::<u32>::new();
+    earcut.earcut_slice(&data, &[], &mut triangles);
+    assert_eq!(triangles.len(), 30);
+    assert!(earcut.last_deviation() < 1e-14);
+    assert!(deviation(data, &[], &triangles) < 1e-14);
+}
+
+#[test]
 fn test_collinear_polygon_has_zero_deviation() {
     // on the line y = 2x; the shoelace sum of these points is not exactly zero
     let data = [[0.1, 0.2], [1.3, 2.6], [2.5, 5.0], [3.7, 7.4]];
@@ -502,13 +557,17 @@ fn test_nested_splits_do_not_overflow_a_small_stack() {
         .stack_size(128 * 1024)
         .spawn(move || {
             let mut triangles: Vec<u32> = vec![];
-            Earcut::new().earcut(data.iter().copied(), &hole_indices, &mut triangles);
+            let mut float = Earcut::new();
+            float.earcut(data.iter().copied(), &hole_indices, &mut triangles);
+            assert_eq!(float.last_deviation(), 0.0);
             assert_eq!(triangles.len() / 3, 3002);
             assert_eq!(
                 deviation(data.iter().copied(), &hole_indices, &triangles),
                 0.0
             );
-            EarcutI32::new().earcut(data_i.iter().copied(), &hole_indices, &mut triangles);
+            let mut int = EarcutI32::new();
+            int.earcut(data_i.iter().copied(), &hole_indices, &mut triangles);
+            assert_eq!(int.last_deviation(), 0);
             assert_eq!(triangles.len() / 3, 3002);
             assert_eq!(
                 int_deviation(data_i.iter().copied(), &hole_indices, &triangles),
