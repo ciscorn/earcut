@@ -21,11 +21,9 @@ Raw logs and source snapshots go under `target/hpp-comparison/`, or the director
 specified by `--output`. Use `--cases` and `--modes` to narrow a run, and
 `--case-sample-ms CASE=MS` to extend individual samples.
 
-`results-m4-pro.json` contains the historical public-API comparison used in the
-project README. Its power conditions were not recorded during measurement, so
-the timings are provisional. Source hashes identify the code measured; later
-correctness fixes are not reflected in those hashes. Checkout and snapshot paths
-have been normalized without changing timings or hashes.
+`results-m4-pro.json` contains the public-API comparison (`f64`, `i32`, and
+`cpp_once`) used in the project README, including power-state metadata and
+source hashes.
 
 The other result files preserve earlier experiments. In particular,
 `results-m4-pro.internal-reuse.json` and the earlier archives include C++ internal
