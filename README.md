@@ -6,7 +6,8 @@
 
 A Rust port of the [mapbox/earcut](https://github.com/mapbox/earcut) polygon triangulation library.
 
-- Tracks the triangulation behavior and optional Delaunay refinement from the latest earcut 3.2.4.
+- Tracks [mapbox/earcut 3.3.0](https://github.com/mapbox/earcut/releases/tag/v3.3.0), including optional Delaunay refinement.
+- Call `last_deviation()` on the triangulator to check area coverage without scanning the input and triangles again.
 - Designed to avoid unnecessary memory allocations. Internal buffers and the output index vector can be reused across multiple triangulations.
 - Also provides `earcut::int::EarcutI32` for integer coordinates with exact integer predicates, but it can be slower than the float-based `Earcut` on modern CPUs.
 - An additional helper, `utils3d::project3d_to_2d`, projects coplanar 3D polygons onto a 2D plane for use with earcut.

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Earcut::last_deviation()` and `EarcutI32::last_deviation()` report the area difference from the most recent triangulation.
+
+### Fixed
+
+- Reduce rounding errors for small polygons far from the origin, following [mapbox/earcut 3.3.0](https://github.com/mapbox/earcut/releases/tag/v3.3.0).
+
 ## [0.4.12](https://github.com/georust/earcut/compare/v0.4.11...v0.4.12) - 2026-11-02
 
 ### Added

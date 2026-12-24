@@ -511,6 +511,8 @@ pub struct Earcut<T: Float> {
     /// halves of split polygons waiting to be triangulated, so deeply nested
     /// splits don't grow the call stack
     split_stack: Vec<NodeOffset>,
+    rings_area: T,
+    triangles_area: T,
     hole_blocks: HoleBlockIndex<T>,
 }
 
@@ -532,7 +534,25 @@ impl<T: Float> Earcut<T> {
             sort_queue: Vec::new(),
             sort_scratch: Vec::new(),
             split_stack: Vec::new(),
+            rings_area: T::zero(),
+            triangles_area: T::zero(),
             hole_blocks: HoleBlockIndex::new(),
+        }
+    }
+
+    /// Returns the relative area difference from the last triangulation.
+    /// The result can differ from [`deviation`] due to rounding. With no triangles,
+    /// even a small nonzero ring area counts as a mismatch.
+    ///
+    /// Areas are accumulated during [`earcut`](Self::earcut) or
+    /// [`earcut_slice`](Self::earcut_slice). Each call replaces the previous
+    /// result, initially zero. If the outer ring collapses to one or two
+    /// vertices, holes are ignored. For modified triangles, use [`deviation`].
+    pub fn last_deviation(&self) -> T {
+        if self.triangles_area == self.rings_area {
+            T::zero()
+        } else {
+            ((self.triangles_area - self.rings_area) / self.rings_area).abs()
         }
     }
 
@@ -550,7 +570,7 @@ impl<T: Float> Earcut<T> {
     /// # Compatibility
     ///
     /// The triangulation and index order are not guaranteed to match
-    /// mapbox/earcut (upstream main at `934e54d`). Ties between candidates
+    /// mapbox/earcut 3.3.0. Ties between candidates
     /// for a hole bridge may be resolved differently.
     ///
     /// # Panics
@@ -601,6 +621,8 @@ impl<T: Float> Earcut<T> {
 
     #[inline]
     fn run<N: Index>(&mut self, data: &[[T; 2]], hole_indices: &[N], triangles_out: &mut Vec<N>) {
+        self.rings_area = T::zero();
+        self.triangles_area = T::zero();
         if data.len() < 3 {
             return;
         }
@@ -654,7 +676,7 @@ impl<T: Float> Earcut<T> {
         self.split_stack.clear();
         let mut start_i = Some(outer_node_i);
         while let Some(ear_i) = start_i {
-            earcut_linked(
+            let area = earcut_linked(
                 &mut self.nodes,
                 ear_i,
                 triangles_out,
@@ -665,6 +687,7 @@ impl<T: Float> Earcut<T> {
                 &mut self.sort_scratch,
                 &mut self.split_stack,
             );
+            self.triangles_area = self.triangles_area + area;
             start_i = self.split_stack.pop();
         }
     }
@@ -685,7 +708,14 @@ impl<T: Float> Earcut<T> {
         let mut last_i: Option<NodeOffset> = None;
         let iter = data.iter().enumerate();
 
-        if clockwise == (signed_area(data) > T::zero()) {
+        let sum = signed_area(data);
+        // Only the outer ring is requested clockwise.
+        self.rings_area = if clockwise {
+            sum.abs()
+        } else {
+            self.rings_area - sum.abs()
+        };
+        if clockwise == (sum > T::zero()) {
             for (i, &xy) in iter {
                 let idx = start + i;
                 last_i = Some(insert_node(&mut self.nodes, idx as u32, xy, last_i));
@@ -796,7 +826,7 @@ fn earcut_linked<T: Float, N: Index>(
     sort_queue: &mut Vec<(i32, NodeOffset)>,
     sort_scratch: &mut Vec<(i32, NodeOffset)>,
     split_stack: &mut Vec<NodeOffset>,
-) {
+) -> T {
     if inv_size != T::zero() {
         earcut_linked_impl::<T, N, true>(
             nodes,
@@ -808,7 +838,7 @@ fn earcut_linked<T: Float, N: Index>(
             sort_queue,
             sort_scratch,
             split_stack,
-        );
+        )
     } else {
         earcut_linked_impl::<T, N, false>(
             nodes,
@@ -820,7 +850,7 @@ fn earcut_linked<T: Float, N: Index>(
             sort_queue,
             sort_scratch,
             split_stack,
-        );
+        )
     }
 }
 
@@ -835,7 +865,7 @@ fn earcut_linked_impl<T: Float, N: Index, const HASHED: bool>(
     sort_queue: &mut Vec<(i32, NodeOffset)>,
     sort_scratch: &mut Vec<(i32, NodeOffset)>,
     split_stack: &mut Vec<NodeOffset>,
-) {
+) -> T {
     let mut ear_i = ear_i;
 
     // interlink polygon nodes in z-order
@@ -851,6 +881,7 @@ fn earcut_linked_impl<T: Float, N: Index, const HASHED: bool>(
         );
     }
 
+    let mut sum = T::zero();
     let mut stop_i = ear_i;
     let mut cured = false;
     // a strictly convex ring has no vertex that could block an ear, so skip the point
@@ -866,15 +897,18 @@ fn earcut_linked_impl<T: Float, N: Index, const HASHED: bool>(
         }
         let ni = ear.next_i;
 
-        let (is_ear, prev, next) = if HASHED && convex {
-            let (a, c) = (node!(nodes, ear.prev_i), node!(nodes, ear.next_i));
-            (area(a, ear, c) < T::zero(), a, c)
-        } else if HASHED {
-            is_ear_hashed(nodes, ear, min_x, min_y, inv_size)
-        } else {
-            is_ear(nodes, ear)
-        };
-        if is_ear {
+        let prev = node!(nodes, ear.prev_i);
+        let next = node!(nodes, ni);
+        let ear_area = area(prev, ear, next);
+        if ear_area < T::zero()
+            && (convex
+                || if HASHED {
+                    is_ear_hashed(nodes, prev, ear, next, min_x, min_y, inv_size)
+                } else {
+                    is_ear(nodes, prev, ear, next)
+                })
+        {
+            sum = sum - ear_area;
             let next_i = next.index();
             let next_node_i = ear.next_i;
 
@@ -910,7 +944,7 @@ fn earcut_linked_impl<T: Float, N: Index, const HASHED: bool>(
             // Cure local self-intersections once before falling back to a
             // polygon split.
             if !cured {
-                ear_i = cure_local_intersections(nodes, ear_i, triangles);
+                ear_i = cure_local_intersections(nodes, ear_i, triangles, &mut sum);
                 stop_i = ear_i;
                 cured = true;
                 continue;
@@ -920,6 +954,7 @@ fn earcut_linked_impl<T: Float, N: Index, const HASHED: bool>(
             break;
         }
     }
+    sum
 }
 
 /// check whether every vertex of a ring is strictly convex
@@ -936,23 +971,10 @@ fn is_convex<T: Float>(nodes: &[Node<T>], start_i: NodeOffset) -> bool {
         }
     }
 }
-/// check whether a polygon node forms a valid ear with adjacent nodes
-fn is_ear<'a, T: Float>(
-    nodes: &'a [Node<T>],
-    ear: &'a Node<T>,
-) -> (bool, &'a Node<T>, &'a Node<T>) {
-    let b = ear;
-    let a = node!(nodes, b.prev_i);
-    let c = node!(nodes, b.next_i);
 
-    if area(a, b, c) >= T::zero() {
-        // reflex, can't be an ear
-        return (false, a, c);
-    }
-
-    // now make sure we don't have other points inside the potential ear
-
-    // triangle bbox for z-order range
+/// Returns true if no other vertex blocks this convex ear.
+fn is_ear<T: Float>(nodes: &[Node<T>], a: &Node<T>, b: &Node<T>, c: &Node<T>) -> bool {
+    // triangle bbox
     let x0 = a.xy[0].min(b.xy[0].min(c.xy[0]));
     let y0 = a.xy[1].min(b.xy[1].min(c.xy[1]));
     let x1 = a.xy[0].max(b.xy[0].max(c.xy[0]));
@@ -966,29 +988,22 @@ fn is_ear<'a, T: Float>(
             && point_in_triangle_except_first(a.xy, b.xy, c.xy, p.xy)
             && area(p_prev, p, p_next) >= T::zero()
         {
-            return (false, a, c);
+            return false;
         }
         (p_prev, p) = (p, p_next);
     }
-    (true, a, c)
+    true
 }
 
-fn is_ear_hashed<'a, T: Float>(
-    nodes: &'a [Node<T>],
-    ear: &'a Node<T>,
+fn is_ear_hashed<T: Float>(
+    nodes: &[Node<T>],
+    a: &Node<T>,
+    b: &Node<T>,
+    c: &Node<T>,
     min_x: T,
     min_y: T,
     inv_size: T,
-) -> (bool, &'a Node<T>, &'a Node<T>) {
-    let b = ear;
-    let a = node!(nodes, b.prev_i);
-    let c = node!(nodes, b.next_i);
-
-    if area(a, b, c) >= T::zero() {
-        // reflex, can't be an ear
-        return (false, a, c);
-    }
-
+) -> bool {
     // Cache vertex coordinates in stack locals so the inner loops don't
     // reload them through the (potentially aliased) node references.
     let a_xy = a.xy;
@@ -1017,8 +1032,8 @@ fn is_ear_hashed<'a, T: Float>(
     // `point_in_triangle_except_first` already rejects points coinciding with
     // `a`, so only the shared `c` vertex needs an identity check (matches the
     // C++ reference).
-    let mut o_n = ear.next_z_i.map(|i| node!(nodes, i));
-    let mut o_p = ear.prev_z_i.map(|i| node!(nodes, i));
+    let mut o_n = b.next_z_i.map(|i| node!(nodes, i));
+    let mut o_p = b.prev_z_i.map(|i| node!(nodes, i));
     while let (Some(n), Some(p)) = (o_n, o_p) {
         if n.z > max_z || p.z < min_z {
             break;
@@ -1027,13 +1042,13 @@ fn is_ear_hashed<'a, T: Float>(
             && point_in_triangle_except_first(a_xy, b_xy, c_xy, n.xy)
             && area(node!(nodes, n.prev_i), n, node!(nodes, n.next_i)) >= T::zero()
         {
-            return (false, a, c);
+            return false;
         }
         if !ptr::eq(p, c)
             && point_in_triangle_except_first(a_xy, b_xy, c_xy, p.xy)
             && area(node!(nodes, p.prev_i), p, node!(nodes, p.next_i)) >= T::zero()
         {
-            return (false, a, c);
+            return false;
         }
         o_n = n.next_z_i.map(|i| node!(nodes, i));
         o_p = p.prev_z_i.map(|i| node!(nodes, i));
@@ -1048,7 +1063,7 @@ fn is_ear_hashed<'a, T: Float>(
             && point_in_triangle_except_first(a_xy, b_xy, c_xy, n.xy)
             && area(node!(nodes, n.prev_i), n, node!(nodes, n.next_i)) >= T::zero()
         {
-            return (false, a, c);
+            return false;
         }
         o_n = n.next_z_i.map(|i| node!(nodes, i));
     }
@@ -1062,12 +1077,12 @@ fn is_ear_hashed<'a, T: Float>(
             && point_in_triangle_except_first(a_xy, b_xy, c_xy, p.xy)
             && area(node!(nodes, p.prev_i), p, node!(nodes, p.next_i)) >= T::zero()
         {
-            return (false, a, c);
+            return false;
         }
         o_p = p.prev_z_i.map(|i| node!(nodes, i));
     }
 
-    (true, a, c)
+    true
 }
 
 /// go through all polygon nodes and cure small local self-intersections
@@ -1075,6 +1090,7 @@ fn cure_local_intersections<T: Float, N: Index>(
     nodes: &mut [Node<T>],
     mut start_i: NodeOffset,
     triangles: &mut Vec<N>,
+    sum: &mut T,
 ) -> NodeOffset {
     let mut p_i = start_i;
     let mut cured = false;
@@ -1097,6 +1113,7 @@ fn cure_local_intersections<T: Float, N: Index>(
                 N::from_usize(b.index() as usize),
             ]);
 
+            *sum = *sum + area(a, p, b).abs();
             let b_next_i = b.next_i;
             remove_node(nodes, p.link_info());
             let pnl = node!(nodes, p_next_i).link_info();
@@ -1814,8 +1831,8 @@ fn remove_node<T: Float>(nodes: &mut [Node<T>], pl: LinkInfo) -> (NodeOffset, No
     (pl.prev_i, pl.next_i)
 }
 
-/// Returns a percentage difference between the polygon area and its triangulation area;
-/// used to verify correctness of triangulation
+/// Returns the relative difference between polygon and triangulation areas.
+/// For the most recent unmodified output, see [`Earcut::last_deviation`].
 ///
 /// # Panics
 ///
@@ -1840,8 +1857,8 @@ pub fn deviation<T: Float, N: Index>(
                 - (data[a][0] - data[b][0]) * (data[c][1] - data[a][1]))
                 .abs();
     }
-    // Use a local origin for zero-area output checks, retaining the existing
-    // rounding behavior when comparing nonzero polygon and triangle areas.
+    // For zero-area output, a triangle fan also avoids shoelace roundoff
+    // on collinear points without masking missing triangles.
     let ring_area = |ring: &[[T; 2]]| {
         if triangles_area == T::zero() {
             deviation_ring_area(ring)
@@ -1902,9 +1919,13 @@ fn deviation_ring_area<T: Float>(data: &[[T; 2]]) -> T {
 /// signed area of a polygon ring (twice the geometric area)
 fn signed_area<T: Float>(data: &[[T; 2]]) -> T {
     debug_assert!(!data.is_empty());
-    let [mut bx, mut by] = data[data.len() - 1];
+    // Measure Y relative to the ring to avoid cancellation far from the origin.
+    let y0 = data[0][1];
+    let [mut bx, last_y] = data[data.len() - 1];
+    let mut by = last_y - y0;
     let mut sum = T::zero();
-    for &[ax, ay] in data {
+    for &[ax, y] in data {
+        let ay = y - y0;
         sum = sum + (bx - ax) * (ay + by);
         (bx, by) = (ax, ay);
     }
