@@ -82,34 +82,19 @@ fn insert_remove<T: Float>() {
     assert_eq!(at(&nodes, saved).next_i, new);
     assert_eq!(at(&nodes, new).index(), 4);
 
-    // Use insertion order for the Z list. Its neighbors can coincide
-    // with the ring neighbors or differ from them.
     for i in 1..=4 {
         check_links(&nodes, i);
         assert_eq!(nodes[i].index(), i as u32);
-        nodes[i].prev_z_i = (i > 1).then(|| node_offset::<Node<T>>(i - 1));
-        nodes[i].next_z_i = (i < 4).then(|| node_offset::<Node<T>>(i + 1));
     }
     let removed: usize = kani::any();
     kani::assume((1..=4).contains(&removed));
-    let links = nodes[removed].link_info();
-    kani::cover!(links.prev_z_i == Some(links.prev_i) && links.next_z_i == Some(links.next_i));
-    let (prev, next) = remove_node(&mut nodes, links);
+    let (prev, next) = (nodes[removed].prev_i, nodes[removed].next_i);
+    remove_node(&mut nodes, prev, next);
     assert_eq!(at(&nodes, prev).next_i, next);
     assert_eq!(at(&nodes, next).prev_i, prev);
     for i in 1..=4 {
         if i != removed {
             check_links(&nodes, i);
-            let p = if i == removed + 1 { i - 2 } else { i - 1 };
-            let n = if i + 1 == removed { i + 2 } else { i + 1 };
-            assert_eq!(
-                nodes[i].prev_z_i,
-                (p > 0).then(|| node_offset::<Node<T>>(p))
-            );
-            assert_eq!(
-                nodes[i].next_z_i,
-                (n <= 4).then(|| node_offset::<Node<T>>(n))
-            );
         }
     }
 }

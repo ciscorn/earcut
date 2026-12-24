@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Earcut::last_deviation()` and `EarcutI32::last_deviation()` report the area difference from the most recent triangulation.
 
+### Changed
+
+- Speed up ear clipping for both `Earcut` and `EarcutI32` using a reflex-only spatial block index, blocker witness caching, and a more compact node layout.
+
 ### Fixed
 
 - Reduce rounding errors for small polygons far from the origin, following [mapbox/earcut 3.3.0](https://github.com/mapbox/earcut/releases/tag/v3.3.0).

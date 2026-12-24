@@ -166,7 +166,7 @@ const INDEX_MASK: u32 = !STEINER_BIT;
 struct Node {
     /// vertex index in coordinates array (lower 31 bits) + steiner flag (bit 31)
     i_steiner: u32,
-    /// z-order curve value
+    /// hole block id during hole elimination; reflex index slot during ear clipping
     z: i32,
     /// vertex coordinates x
     xy: [i32; 2],
@@ -174,17 +174,485 @@ struct Node {
     prev_i: NodeOffset,
     /// next vertex nodes in a polygon ring
     next_i: NodeOffset,
-    /// previous nodes in z-order
-    prev_z_i: Option<NodeOffset>,
-    /// next nodes in z-order
-    next_z_i: Option<NodeOffset>,
 }
 
-struct LinkInfo {
-    prev_i: NodeOffset,
-    next_i: NodeOffset,
-    prev_z_i: Option<NodeOffset>,
-    next_z_i: Option<NodeOffset>,
+const REFLEX_BLOCK_SHIFT: usize = 4;
+const REFLEX_BLOCK_SIZE: usize = 1 << REFLEX_BLOCK_SHIFT;
+const NOT_IN_REFLEX_INDEX: i32 = -1;
+
+#[inline(always)]
+fn overflow_tag(idx: usize) -> i32 {
+    -(idx as i32) - 2
+}
+
+#[inline(always)]
+fn overflow_idx(z: i32) -> usize {
+    (-z - 2) as usize
+}
+
+#[derive(Clone, Copy)]
+struct ReflexBlock {
+    min_z: i32,
+    len: u32,
+    bbox: [i32; 4],
+}
+
+/// Z-order sorted flat block index (and unsorted flat list for medium rings)
+/// of reflex/collinear vertices used during ear clipping.
+struct ReflexBlockIndex {
+    block_max_z: Vec<i32>,
+    blocks: Vec<ReflexBlock>,
+    coords: Vec<[i32; 2]>,
+    node_offs: Vec<NodeOffset>,
+    overflow_coords: Vec<[i32; 2]>,
+    overflow_offs: Vec<NodeOffset>,
+    overflow_bbox: [i32; 4],
+    live_count: usize,
+}
+
+impl ReflexBlockIndex {
+    fn new() -> Self {
+        Self {
+            block_max_z: Vec::new(),
+            blocks: Vec::new(),
+            coords: Vec::new(),
+            node_offs: Vec::new(),
+            overflow_coords: Vec::new(),
+            overflow_offs: Vec::new(),
+            overflow_bbox: empty_bbox(),
+            live_count: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.live_count == 0
+    }
+
+    fn build_flat(
+        &mut self,
+        nodes: &mut [Node],
+        start_i: NodeOffset,
+        witnesses: &mut Vec<Option<NodeOffset>>,
+    ) -> bool {
+        self.coords.clear();
+        self.node_offs.clear();
+        self.live_count = 0;
+
+        if witnesses.len() < nodes.len() {
+            witnesses.resize(nodes.len(), None);
+        }
+
+        let mut p_i = start_i;
+        loop {
+            witnesses[node_idx(p_i)] = None;
+            let p = node!(nodes, p_i);
+            let prev = node!(nodes, p.prev_i);
+            let next_i = p.next_i;
+            let next = node!(nodes, next_i);
+            let xy = p.xy;
+            if area(prev, p, next) < 0 {
+                node_mut!(nodes, p_i).z = NOT_IN_REFLEX_INDEX;
+            } else {
+                let slot = self.coords.len();
+                self.coords.push(xy);
+                self.node_offs.push(p_i);
+                node_mut!(nodes, p_i).z = slot as i32;
+                self.live_count += 1;
+            }
+            p_i = next_i;
+            if p_i == start_i {
+                break;
+            }
+        }
+
+        self.live_count == 0
+    }
+
+    #[inline(always)]
+    fn remove_flat(&mut self, nodes: &mut [Node], p_i: NodeOffset) {
+        let z = node!(nodes, p_i).z;
+        if z >= 0 {
+            let slot = z as usize;
+            let last = self.coords.len() - 1;
+            self.coords.swap_remove(slot);
+            self.node_offs.swap_remove(slot);
+            if slot != last {
+                let moved = self.node_offs[slot];
+                node_mut!(nodes, moved).z = slot as i32;
+            }
+            node_mut!(nodes, p_i).z = NOT_IN_REFLEX_INDEX;
+            self.live_count -= 1;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_flat(&mut self, nodes: &mut [Node], p_i: NodeOffset) {
+        let xy = node!(nodes, p_i).xy;
+        let slot = self.coords.len();
+        self.coords.push(xy);
+        self.node_offs.push(p_i);
+        node_mut!(nodes, p_i).z = slot as i32;
+        self.live_count += 1;
+    }
+
+    #[inline(always)]
+    fn update_vertex_flat(&mut self, nodes: &mut [Node], p_i: NodeOffset, p_area: i64) {
+        let z = node!(nodes, p_i).z;
+        if p_area < 0 {
+            if z >= 0 {
+                self.remove_flat(nodes, p_i);
+            }
+        } else if z == NOT_IN_REFLEX_INDEX {
+            self.push_flat(nodes, p_i);
+        }
+    }
+
+    #[inline(always)]
+    fn refresh_vertex_flat(&mut self, nodes: &mut [Node], p_i: NodeOffset) {
+        let p = node!(nodes, p_i);
+        let p_area = area(node!(nodes, p.prev_i), p, node!(nodes, p.next_i));
+        self.update_vertex_flat(nodes, p_i, p_area);
+    }
+
+    #[inline]
+    fn find_blocker_flat(
+        &self,
+        nodes: &[Node],
+        a: &Node,
+        b: &Node,
+        c: &Node,
+        small_path: bool,
+    ) -> Option<NodeOffset> {
+        let a_xy = a.xy;
+        let b_xy = b.xy;
+        let c_xy = c.xy;
+
+        let x0 = a_xy[0].min(b_xy[0].min(c_xy[0]));
+        let y0 = a_xy[1].min(b_xy[1].min(c_xy[1]));
+        let x1 = a_xy[0].max(b_xy[0].max(c_xy[0]));
+        let y1 = a_xy[1].max(b_xy[1].max(c_xy[1]));
+
+        if small_path {
+            for (slot, &xy) in self.coords.iter().enumerate() {
+                if ((xy[0] >= x0) & (xy[0] <= x1) & (xy[1] >= y0) & (xy[1] <= y1))
+                    && !(a_xy[0] == xy[0] && a_xy[1] == xy[1])
+                    && small_point_in_triangle(a_xy, b_xy, c_xy, xy)
+                {
+                    let n_i = self.node_offs[slot];
+                    let n = node!(nodes, n_i);
+                    if !ptr::eq(n, c)
+                        && small_area_non_negative(
+                            node!(nodes, n.prev_i).xy,
+                            xy,
+                            node!(nodes, n.next_i).xy,
+                        )
+                    {
+                        return Some(n_i);
+                    }
+                }
+            }
+        } else {
+            for (slot, &xy) in self.coords.iter().enumerate() {
+                if ((xy[0] >= x0) & (xy[0] <= x1) & (xy[1] >= y0) & (xy[1] <= y1))
+                    && point_in_triangle_except_first(a_xy, b_xy, c_xy, xy)
+                {
+                    let n_i = self.node_offs[slot];
+                    let n = node!(nodes, n_i);
+                    if !ptr::eq(n, c)
+                        && area(node!(nodes, n.prev_i), n, node!(nodes, n.next_i)) >= 0
+                    {
+                        return Some(n_i);
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_overflow(
+        &mut self,
+        nodes: &mut [Node],
+        p_i: NodeOffset,
+        min_x: i32,
+        min_y: i32,
+        shift: u32,
+    ) {
+        let xy = node!(nodes, p_i).xy;
+        if !self.blocks.is_empty() {
+            let z = z_order(xy, min_x, min_y, shift);
+            let mut blk = self.block_max_z.partition_point(|&mz| mz < z);
+            if blk == self.blocks.len() {
+                blk -= 1;
+            }
+            let len = self.blocks[blk].len as usize;
+            if len < REFLEX_BLOCK_SIZE {
+                let slot = (blk << REFLEX_BLOCK_SHIFT) | len;
+                self.coords[slot] = xy;
+                self.node_offs[slot] = p_i;
+                self.blocks[blk].len = (len + 1) as u32;
+                if z < self.blocks[blk].min_z {
+                    self.blocks[blk].min_z = z;
+                }
+                if z > self.block_max_z[blk] {
+                    self.block_max_z[blk] = z;
+                }
+                union_bbox(&mut self.blocks[blk].bbox, [xy[0], xy[1], xy[0], xy[1]]);
+                node_mut!(nodes, p_i).z = slot as i32;
+                self.live_count += 1;
+                return;
+            }
+        }
+        let idx = self.overflow_offs.len();
+        self.overflow_coords.push(xy);
+        self.overflow_offs.push(p_i);
+        union_bbox(&mut self.overflow_bbox, [xy[0], xy[1], xy[0], xy[1]]);
+        node_mut!(nodes, p_i).z = overflow_tag(idx);
+        self.live_count += 1;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        &mut self,
+        nodes: &mut [Node],
+        start_i: NodeOffset,
+        min_x: i32,
+        min_y: i32,
+        shift: u32,
+        order: &mut Vec<(i32, NodeOffset)>,
+        scratch: &mut Vec<(i32, NodeOffset)>,
+        witnesses: &mut Vec<Option<NodeOffset>>,
+    ) -> bool {
+        order.clear();
+        self.block_max_z.clear();
+        self.blocks.clear();
+        self.coords.clear();
+        self.node_offs.clear();
+        self.overflow_coords.clear();
+        self.overflow_offs.clear();
+        self.overflow_bbox = empty_bbox();
+        self.live_count = 0;
+
+        if witnesses.len() < nodes.len() {
+            witnesses.resize(nodes.len(), None);
+        }
+
+        let mut p_i = start_i;
+        loop {
+            witnesses[node_idx(p_i)] = None;
+            let p = node!(nodes, p_i);
+            let prev = node!(nodes, p.prev_i);
+            let next_i = p.next_i;
+            let next = node!(nodes, next_i);
+            let xy = p.xy;
+            if area(prev, p, next) < 0 {
+                node_mut!(nodes, p_i).z = NOT_IN_REFLEX_INDEX;
+            } else {
+                let z = z_order(xy, min_x, min_y, shift);
+                order.push((z, p_i));
+            }
+            p_i = next_i;
+            if p_i == start_i {
+                break;
+            }
+        }
+
+        self.live_count = order.len();
+        if self.live_count == 0 {
+            return true;
+        }
+
+        crate::sort_by_z(order, scratch);
+
+        let n_blocks = order.len().div_ceil(REFLEX_BLOCK_SIZE);
+        self.block_max_z.reserve(n_blocks);
+        self.blocks.reserve(n_blocks);
+        let total_slots = n_blocks << REFLEX_BLOCK_SHIFT;
+        self.coords.resize(total_slots, [0, 0]);
+        self.node_offs.resize(total_slots, Node::PLACEHOLDER_OFFSET);
+
+        for (blk, chunk) in order.chunks(REFLEX_BLOCK_SIZE).enumerate() {
+            let min_z = chunk[0].0;
+            let max_z = chunk[chunk.len() - 1].0;
+            let mut bx0 = i32::MAX;
+            let mut by0 = i32::MAX;
+            let mut bx1 = i32::MIN;
+            let mut by1 = i32::MIN;
+            let base = blk << REFLEX_BLOCK_SHIFT;
+            for (k, &(_, n_i)) in chunk.iter().enumerate() {
+                let slot = base | k;
+                let n = node_mut!(nodes, n_i);
+                n.z = slot as i32;
+                let xy = n.xy;
+                self.coords[slot] = xy;
+                self.node_offs[slot] = n_i;
+                bx0 = bx0.min(xy[0]);
+                by0 = by0.min(xy[1]);
+                bx1 = bx1.max(xy[0]);
+                by1 = by1.max(xy[1]);
+            }
+            self.block_max_z.push(max_z);
+            self.blocks.push(ReflexBlock {
+                min_z,
+                len: chunk.len() as u32,
+                bbox: [bx0, by0, bx1, by1],
+            });
+        }
+
+        false
+    }
+
+    #[inline(always)]
+    fn remove(&mut self, nodes: &mut [Node], p_i: NodeOffset) {
+        let z = node!(nodes, p_i).z;
+        if z >= 0 {
+            let slot = z as usize;
+            let blk = slot >> REFLEX_BLOCK_SHIFT;
+            let new_len = self.blocks[blk].len - 1;
+            self.blocks[blk].len = new_len;
+            let last_slot = (blk << REFLEX_BLOCK_SHIFT) | (new_len as usize);
+            if slot != last_slot {
+                self.coords[slot] = self.coords[last_slot];
+                let moved = self.node_offs[last_slot];
+                self.node_offs[slot] = moved;
+                node_mut!(nodes, moved).z = slot as i32;
+            }
+            if new_len == 0 {
+                self.blocks[blk].bbox = empty_bbox();
+            }
+            node_mut!(nodes, p_i).z = NOT_IN_REFLEX_INDEX;
+            self.live_count -= 1;
+        } else if z <= -2 {
+            let idx = overflow_idx(z);
+            let last_idx = self.overflow_offs.len() - 1;
+            self.overflow_coords.swap_remove(idx);
+            self.overflow_offs.swap_remove(idx);
+            if idx != last_idx {
+                let moved = self.overflow_offs[idx];
+                node_mut!(nodes, moved).z = overflow_tag(idx);
+            }
+            if self.overflow_offs.is_empty() {
+                self.overflow_bbox = empty_bbox();
+            }
+            node_mut!(nodes, p_i).z = NOT_IN_REFLEX_INDEX;
+            self.live_count -= 1;
+        }
+    }
+
+    #[inline(always)]
+    fn update_vertex(
+        &mut self,
+        nodes: &mut [Node],
+        p_i: NodeOffset,
+        p_area: i64,
+        min_x: i32,
+        min_y: i32,
+        shift: u32,
+    ) {
+        let z = node!(nodes, p_i).z;
+        if p_area < 0 {
+            if z != NOT_IN_REFLEX_INDEX {
+                self.remove(nodes, p_i);
+            }
+        } else if z == NOT_IN_REFLEX_INDEX {
+            self.push_overflow(nodes, p_i, min_x, min_y, shift);
+        }
+    }
+
+    #[inline(always)]
+    fn refresh_vertex(
+        &mut self,
+        nodes: &mut [Node],
+        p_i: NodeOffset,
+        min_x: i32,
+        min_y: i32,
+        shift: u32,
+    ) {
+        let p = node!(nodes, p_i);
+        let p_area = area(node!(nodes, p.prev_i), p, node!(nodes, p.next_i));
+        self.update_vertex(nodes, p_i, p_area, min_x, min_y, shift);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn find_blocker(
+        &self,
+        nodes: &[Node],
+        a: &Node,
+        b: &Node,
+        c: &Node,
+        min_x: i32,
+        min_y: i32,
+        shift: u32,
+    ) -> Option<NodeOffset> {
+        let a_xy = a.xy;
+        let b_xy = b.xy;
+        let c_xy = c.xy;
+
+        let x0 = a_xy[0].min(b_xy[0].min(c_xy[0]));
+        let y0 = a_xy[1].min(b_xy[1].min(c_xy[1]));
+        let x1 = a_xy[0].max(b_xy[0].max(c_xy[0]));
+        let y1 = a_xy[1].max(b_xy[1].max(c_xy[1]));
+
+        let n_blocks = self.blocks.len();
+        if n_blocks > 0 {
+            let (start_blk, max_z) = if n_blocks == 1 {
+                (0, i32::MAX)
+            } else {
+                let min_z = z_order([x0, y0], min_x, min_y, shift);
+                let max_z = z_order([x1, y1], min_x, min_y, shift);
+                (self.block_max_z.partition_point(|&mz| mz < min_z), max_z)
+            };
+            for (offset, block) in self.blocks[start_blk..].iter().enumerate() {
+                if block.min_z > max_z {
+                    break;
+                }
+                let [bx0, by0, bx1, by1] = block.bbox;
+                if (bx1 >= x0) & (bx0 <= x1) & (by1 >= y0) & (by0 <= y1) {
+                    let base = (start_blk + offset) << REFLEX_BLOCK_SHIFT;
+                    let end = base + block.len as usize;
+                    for (k, &xy) in self.coords[base..end].iter().enumerate() {
+                        if ((xy[0] >= x0) & (xy[0] <= x1) & (xy[1] >= y0) & (xy[1] <= y1))
+                            && point_in_triangle_except_first(a_xy, b_xy, c_xy, xy)
+                        {
+                            let n_i = self.node_offs[base + k];
+                            let n = node!(nodes, n_i);
+                            if !ptr::eq(n, c)
+                                && area(node!(nodes, n.prev_i), n, node!(nodes, n.next_i)) >= 0
+                            {
+                                return Some(n_i);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !self.overflow_offs.is_empty() {
+            let [bx0, by0, bx1, by1] = self.overflow_bbox;
+            if (bx1 >= x0) & (bx0 <= x1) & (by1 >= y0) & (by0 <= y1) {
+                for (idx, &xy) in self.overflow_coords.iter().enumerate() {
+                    if ((xy[0] >= x0) & (xy[0] <= x1) & (xy[1] >= y0) & (xy[1] <= y1))
+                        && point_in_triangle_except_first(a_xy, b_xy, c_xy, xy)
+                    {
+                        let n_i = self.overflow_offs[idx];
+                        let n = node!(nodes, n_i);
+                        if !ptr::eq(n, c)
+                            && area(node!(nodes, n.prev_i), n, node!(nodes, n.next_i)) >= 0
+                        {
+                            return Some(n_i);
+                        }
+                    }
+                }
+            }
+        }
+
+        None
+    }
 }
 
 const HOLE_BLOCK_SIZE: usize = 16;
@@ -281,25 +749,27 @@ impl HoleBlockIndex {
         let mut p_i = head_i;
         loop {
             let block = self.bboxes.len();
+            let block_z = i32::try_from(block).expect("too many hole index blocks");
             self.heads.push(p_i);
             self.block_chunks.push(u32::MAX);
 
-            let mut min_x = i32::MAX;
-            let mut min_y = i32::MAX;
-            let mut max_x = i32::MIN;
-            let mut max_y = i32::MIN;
+            let [x0, y0] = node!(nodes, p_i).xy;
+            let mut min_x = x0;
+            let mut min_y = y0;
+            let mut max_x = x0;
+            let mut max_y = y0;
             let mut count = 0;
 
             loop {
-                let p = node!(nodes, p_i);
-                let (next_i, [x, y]) = (p.next_i, p.xy);
-                let [next_x, next_y] = node!(nodes, next_i).xy;
-                node_mut!(nodes, p_i).z = i32::try_from(block).expect("too many hole index blocks");
+                let p = node_mut!(nodes, p_i);
+                let next_i = p.next_i;
+                p.z = block_z;
 
-                min_x = min_x.min(x).min(next_x);
-                min_y = min_y.min(y).min(next_y);
-                max_x = max_x.max(x).max(next_x);
-                max_y = max_y.max(y).max(next_y);
+                let [next_x, next_y] = node!(nodes, next_i).xy;
+                min_x = min_x.min(next_x);
+                min_y = min_y.min(next_y);
+                max_x = max_x.max(next_x);
+                max_y = max_y.max(next_y);
 
                 p_i = next_i;
                 count += 1;
@@ -524,8 +994,6 @@ impl Node {
             prev_i: Self::PLACEHOLDER_OFFSET,
             next_i: Self::PLACEHOLDER_OFFSET,
             z: 0,
-            prev_z_i: None,
-            next_z_i: None,
         }
     }
 
@@ -543,15 +1011,21 @@ impl Node {
     fn set_steiner(&mut self) {
         self.i_steiner |= STEINER_BIT;
     }
+}
 
-    fn link_info(&self) -> LinkInfo {
-        LinkInfo {
-            prev_i: self.prev_i,
-            next_i: self.next_i,
-            prev_z_i: self.prev_z_i,
-            next_z_i: self.next_z_i,
-        }
-    }
+#[inline(always)]
+fn node_idx(offset: NodeOffset) -> usize {
+    offset.get() as usize / core::mem::size_of::<Node>()
+}
+
+#[inline(always)]
+fn witness_still_blocks(nodes: &[Node], a: &Node, b: &Node, c: &Node, w_i: NodeOffset) -> bool {
+    let w = node!(nodes, w_i);
+    let w_prev = node!(nodes, w.prev_i);
+    w_prev.next_i == w_i
+        && !ptr::eq(w, c)
+        && point_in_triangle_except_first(a.xy, b.xy, c.xy, w.xy)
+        && area(w_prev, w, node!(nodes, w.next_i)) >= 0
 }
 
 /// main ear slicing loop which triangulates a polygon (given as a linked list)
@@ -568,9 +1042,11 @@ fn earcut_linked<N: Index>(
     sort_queue: &mut Vec<(i32, NodeOffset)>,
     sort_scratch: &mut Vec<(i32, NodeOffset)>,
     split_stack: &mut Vec<NodeOffset>,
+    witnesses: &mut Vec<Option<NodeOffset>>,
+    reflex_index: &mut ReflexBlockIndex,
 ) -> i64 {
     if shift != NO_HASH {
-        earcut_linked_impl::<N, true>(
+        earcut_linked_impl::<N, 2>(
             nodes,
             ear_i,
             triangles,
@@ -581,9 +1057,26 @@ fn earcut_linked<N: Index>(
             sort_queue,
             sort_scratch,
             split_stack,
+            witnesses,
+            reflex_index,
+        )
+    } else if nodes.len() > 20 {
+        earcut_linked_impl::<N, 1>(
+            nodes,
+            ear_i,
+            triangles,
+            min_x,
+            min_y,
+            shift,
+            small_path,
+            sort_queue,
+            sort_scratch,
+            split_stack,
+            witnesses,
+            reflex_index,
         )
     } else {
-        earcut_linked_impl::<N, false>(
+        earcut_linked_impl::<N, 0>(
             nodes,
             ear_i,
             triangles,
@@ -594,12 +1087,14 @@ fn earcut_linked<N: Index>(
             sort_queue,
             sort_scratch,
             split_stack,
+            witnesses,
+            reflex_index,
         )
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn earcut_linked_impl<N: Index, const HASHED: bool>(
+fn earcut_linked_impl<N: Index, const MODE: u8>(
     nodes: &mut Vec<Node>,
     ear_i: NodeOffset,
     triangles: &mut Vec<N>,
@@ -610,63 +1105,143 @@ fn earcut_linked_impl<N: Index, const HASHED: bool>(
     sort_queue: &mut Vec<(i32, NodeOffset)>,
     sort_scratch: &mut Vec<(i32, NodeOffset)>,
     split_stack: &mut Vec<NodeOffset>,
+    witnesses: &mut Vec<Option<NodeOffset>>,
+    reflex_index: &mut ReflexBlockIndex,
 ) -> i64 {
     let mut ear_i = ear_i;
 
-    // interlink polygon nodes in z-order
-    if HASHED {
-        index_curve(nodes, ear_i, min_x, min_y, shift, sort_queue, sort_scratch);
-    }
+    let mut convex = match MODE {
+        2 => reflex_index.build(
+            nodes,
+            ear_i,
+            min_x,
+            min_y,
+            shift,
+            sort_queue,
+            sort_scratch,
+            witnesses,
+        ),
+        1 => reflex_index.build_flat(nodes, ear_i, witnesses),
+        _ => false,
+    };
 
     let mut sum = 0;
     let mut stop_i = ear_i;
     let mut cured = false;
-    // a strictly convex ring has no vertex that could block an ear, so skip the point
-    // checks until a candidate fails; without this, a big convex ring is cut as one fan
-    // of long triangles and each hashed check scans O(n) points
-    let mut convex = HASHED && is_convex(nodes, ear_i);
+    let mut just_clipped = false;
 
     loop {
         let ear = node!(nodes, ear_i);
         if ear.prev_i == ear.next_i {
             break;
         }
+        let prev_i = ear.prev_i;
         let ni = ear.next_i;
 
-        let prev = node!(nodes, ear.prev_i);
+        let prev = node!(nodes, prev_i);
         let next = node!(nodes, ni);
         let ear_area = area(prev, ear, next);
-        if ear_area < 0
-            && (convex
-                || if HASHED {
-                    is_ear_hashed(nodes, prev, ear, next, min_x, min_y, shift)
-                } else if small_path {
-                    is_ear_small(nodes, prev, ear, next)
+        if MODE > 0 && just_clipped && !convex {
+            if MODE == 2 {
+                reflex_index.update_vertex(nodes, ear_i, ear_area, min_x, min_y, shift);
+            } else {
+                reflex_index.update_vertex_flat(nodes, ear_i, ear_area);
+            }
+            if reflex_index.is_empty() {
+                convex = true;
+            }
+        }
+        just_clipped = false;
+        let ear = node!(nodes, ear_i);
+        let prev = node!(nodes, prev_i);
+        let next = node!(nodes, ni);
+
+        let is_valid_ear = if ear_area < 0 {
+            if convex {
+                true
+            } else if MODE > 0 {
+                let w_slot = node_idx(ear_i);
+                if let Some(w_i) = witnesses[w_slot]
+                    && witness_still_blocks(nodes, prev, ear, next, w_i)
+                {
+                    false
                 } else {
-                    is_ear(nodes, prev, ear, next)
-                })
-        {
+                    let blocker = if MODE == 2 {
+                        reflex_index.find_blocker(nodes, prev, ear, next, min_x, min_y, shift)
+                    } else {
+                        reflex_index.find_blocker_flat(nodes, prev, ear, next, small_path)
+                    };
+                    if let Some(blocker_i) = blocker {
+                        witnesses[w_slot] = Some(blocker_i);
+                        false
+                    } else {
+                        true
+                    }
+                }
+            } else if small_path {
+                is_ear_small(nodes, prev, ear, next)
+            } else {
+                is_ear(nodes, prev, ear, next)
+            }
+        } else {
+            false
+        };
+        if is_valid_ear {
             sum -= ear_area;
-            let next_i = next.index();
-            let next_node_i = ear.next_i;
+            let next_idx = next.index();
 
             triangles.extend([
                 N::from_usize(prev.index() as usize),
                 N::from_usize(ear.index() as usize),
-                N::from_usize(next_i as usize),
+                N::from_usize(next_idx as usize),
             ]);
 
-            let ll = ear.link_info();
-            remove_node(nodes, ll);
+            remove_node(nodes, prev_i, ni);
+            if MODE > 0 && !convex {
+                let prev = node!(nodes, prev_i);
+                let prev_area = area(node!(nodes, prev.prev_i), prev, node!(nodes, ni));
+                if MODE == 2 {
+                    reflex_index.update_vertex(nodes, prev_i, prev_area, min_x, min_y, shift);
+                } else {
+                    reflex_index.update_vertex_flat(nodes, prev_i, prev_area);
+                }
+                if reflex_index.is_empty() {
+                    convex = true;
+                } else {
+                    just_clipped = true;
+                }
+            }
 
-            (ear_i, stop_i) = (next_node_i, next_node_i);
+            (ear_i, stop_i) = (ni, ni);
             continue;
         }
 
-        convex = false;
+        if MODE > 0 && convex {
+            convex = if MODE == 2 {
+                reflex_index.build(
+                    nodes,
+                    ear_i,
+                    min_x,
+                    min_y,
+                    shift,
+                    sort_queue,
+                    sort_scratch,
+                    witnesses,
+                )
+            } else {
+                reflex_index.build_flat(nodes, ear_i, witnesses)
+            };
+        } else {
+            convex = false;
+        }
         ear_i = ni;
         if ear_i == stop_i {
-            let (filtered_i, filtered_out) = filter_points(nodes, ear_i, None, None);
+            let reflex_opt = if MODE > 0 && !convex {
+                Some((&mut *reflex_index, MODE == 2, min_x, min_y, shift))
+            } else {
+                None
+            };
+            let (filtered_i, filtered_out) = filter_points(nodes, ear_i, None, None, reflex_opt);
             ear_i = filtered_i;
             if filtered_out {
                 stop_i = ear_i;
@@ -674,7 +1249,13 @@ fn earcut_linked_impl<N: Index, const HASHED: bool>(
             }
 
             if !cured {
-                ear_i = cure_local_intersections::<N>(nodes, ear_i, triangles, &mut sum);
+                let reflex_opt = if MODE > 0 && !convex {
+                    Some((&mut *reflex_index, MODE == 2, min_x, min_y, shift))
+                } else {
+                    None
+                };
+                ear_i =
+                    cure_local_intersections::<N>(nodes, ear_i, triangles, &mut sum, reflex_opt);
                 stop_i = ear_i;
                 cured = true;
                 continue;
@@ -687,21 +1268,6 @@ fn earcut_linked_impl<N: Index, const HASHED: bool>(
     sum
 }
 
-/// check whether every vertex of a ring is strictly convex
-fn is_convex(nodes: &[Node], start_i: NodeOffset) -> bool {
-    let mut p_i = start_i;
-    loop {
-        let p = node!(nodes, p_i);
-        if area(node!(nodes, p.prev_i), p, node!(nodes, p.next_i)) >= 0 {
-            return false;
-        }
-        p_i = p.next_i;
-        if p_i == start_i {
-            return true;
-        }
-    }
-}
-
 /// Returns true if no other vertex blocks this convex ear.
 fn is_ear(nodes: &[Node], a: &Node, b: &Node, c: &Node) -> bool {
     // triangle bbox
@@ -711,7 +1277,7 @@ fn is_ear(nodes: &[Node], a: &Node, b: &Node, c: &Node) -> bool {
     let y1 = a.xy[1].max(b.xy[1].max(c.xy[1]));
 
     let mut p = node!(nodes, c.next_i);
-    let mut p_prev = node!(nodes, p.prev_i);
+    let mut p_prev = c;
     while !ptr::eq(p, a) {
         let p_next = node!(nodes, p.next_i);
         if (p.xy[0] >= x0 && p.xy[0] <= x1 && p.xy[1] >= y0 && p.xy[1] <= y1)
@@ -757,111 +1323,13 @@ fn is_ear_small(nodes: &[Node], a: &Node, b: &Node, c: &Node) -> bool {
     true
 }
 
-fn is_ear_hashed(
-    nodes: &[Node],
-    a: &Node,
-    b: &Node,
-    c: &Node,
-    min_x: i32,
-    min_y: i32,
-    shift: u32,
-) -> bool {
-    // triangle bbox
-    let xy_min = [
-        a.xy[0].min(b.xy[0].min(c.xy[0])),
-        a.xy[1].min(b.xy[1].min(c.xy[1])),
-    ];
-    let xy_max = [
-        a.xy[0].max(b.xy[0].max(c.xy[0])),
-        a.xy[1].max(b.xy[1].max(c.xy[1])),
-    ];
-
-    // z-order range for the current triangle bbox;
-    let min_z = z_order(xy_min, min_x, min_y, shift);
-    let max_z = z_order(xy_max, min_x, min_y, shift);
-
-    // Walk both z-order directions interleaved: the two pointer chases are
-    // independent, so the CPU keeps two loads in flight instead of one on
-    // this latency-bound traversal. Any hit returns immediately, so the visit
-    // order does not change the result.
-    //
-    // Unlike the float version, we keep the bbox prefilter: the i32 comparisons are
-    // cheaper than i64 multiplications.
-    let mut o_n = b.next_z_i.map(|i| node!(nodes, i));
-    let mut o_p = b.prev_z_i.map(|i| node!(nodes, i));
-    while let (Some(n), Some(p)) = (o_n, o_p) {
-        if n.z > max_z || p.z < min_z {
-            break;
-        }
-        if ((n.xy[0] >= xy_min[0])
-            & (n.xy[0] <= xy_max[0])
-            & (n.xy[1] >= xy_min[1])
-            & (n.xy[1] <= xy_max[1]))
-            && (!ptr::eq(n, a) && !ptr::eq(n, c))
-            && point_in_triangle_except_first(a.xy, b.xy, c.xy, n.xy)
-            && area(node!(nodes, n.prev_i), n, node!(nodes, n.next_i)) >= 0
-        {
-            return false;
-        }
-        if ((p.xy[0] >= xy_min[0])
-            & (p.xy[0] <= xy_max[0])
-            & (p.xy[1] >= xy_min[1])
-            & (p.xy[1] <= xy_max[1]))
-            && (!ptr::eq(p, a) && !ptr::eq(p, c))
-            && point_in_triangle_except_first(a.xy, b.xy, c.xy, p.xy)
-            && area(node!(nodes, p.prev_i), p, node!(nodes, p.next_i)) >= 0
-        {
-            return false;
-        }
-        o_n = n.next_z_i.map(|i| node!(nodes, i));
-        o_p = p.prev_z_i.map(|i| node!(nodes, i));
-    }
-
-    // drain the remaining increasing z-order side
-    while let Some(n) = o_n {
-        if n.z > max_z {
-            break;
-        };
-        if ((n.xy[0] >= xy_min[0])
-            & (n.xy[0] <= xy_max[0])
-            & (n.xy[1] >= xy_min[1])
-            & (n.xy[1] <= xy_max[1]))
-            && (!ptr::eq(n, a) && !ptr::eq(n, c))
-            && point_in_triangle_except_first(a.xy, b.xy, c.xy, n.xy)
-            && area(node!(nodes, n.prev_i), n, node!(nodes, n.next_i)) >= 0
-        {
-            return false;
-        }
-        o_n = n.next_z_i.map(|i| node!(nodes, i));
-    }
-
-    // drain the remaining decreasing z-order side
-    while let Some(p) = o_p {
-        if p.z < min_z {
-            break;
-        };
-        if ((p.xy[0] >= xy_min[0])
-            & (p.xy[0] <= xy_max[0])
-            & (p.xy[1] >= xy_min[1])
-            & (p.xy[1] <= xy_max[1]))
-            && (!ptr::eq(p, a) && !ptr::eq(p, c))
-            && point_in_triangle_except_first(a.xy, b.xy, c.xy, p.xy)
-            && area(node!(nodes, p.prev_i), p, node!(nodes, p.next_i)) >= 0
-        {
-            return false;
-        }
-        o_p = p.prev_z_i.map(|i| node!(nodes, i));
-    }
-
-    true
-}
-
 /// go through all polygon nodes and cure small local self-intersections
 fn cure_local_intersections<N: Index>(
     nodes: &mut [Node],
     mut start_i: NodeOffset,
     triangles: &mut Vec<N>,
     sum: &mut i64,
+    mut reflex: Option<(&mut ReflexBlockIndex, bool, i32, i32, u32)>,
 ) -> NodeOffset {
     let mut p_i = start_i;
     let mut cured = false;
@@ -870,7 +1338,8 @@ fn cure_local_intersections<N: Index>(
         let p_next_i = p.next_i;
         let p_next = node!(nodes, p_next_i);
         let b_i = p_next.next_i;
-        let a = node!(nodes, p.prev_i);
+        let a_i = p.prev_i;
+        let a = node!(nodes, a_i);
         let b = node!(nodes, b_i);
 
         if !equals(a, b)
@@ -886,9 +1355,34 @@ fn cure_local_intersections<N: Index>(
 
             *sum += area(a, p, b).abs();
             let b_next_i = b.next_i;
-            remove_node(nodes, p.link_info());
-            let pnl = node!(nodes, p_next_i).link_info();
-            remove_node(nodes, pnl);
+            let (p_prev_i, p_next_i2) = (p.prev_i, p.next_i);
+            if let Some((reflex, hashed, ..)) = reflex.as_mut() {
+                if *hashed {
+                    reflex.remove(nodes, p_i);
+                } else {
+                    reflex.remove_flat(nodes, p_i);
+                }
+            }
+            remove_node(nodes, p_prev_i, p_next_i2);
+            let pn = node!(nodes, p_next_i);
+            let (pn_prev_i, pn_next_i) = (pn.prev_i, pn.next_i);
+            if let Some((reflex, hashed, ..)) = reflex.as_mut() {
+                if *hashed {
+                    reflex.remove(nodes, p_next_i);
+                } else {
+                    reflex.remove_flat(nodes, p_next_i);
+                }
+            }
+            remove_node(nodes, pn_prev_i, pn_next_i);
+            if let Some((reflex, hashed, min_x, min_y, shift)) = reflex.as_mut() {
+                if *hashed {
+                    reflex.refresh_vertex(nodes, a_i, *min_x, *min_y, *shift);
+                    reflex.refresh_vertex(nodes, b_i, *min_x, *min_y, *shift);
+                } else {
+                    reflex.refresh_vertex_flat(nodes, a_i);
+                    reflex.refresh_vertex_flat(nodes, b_i);
+                }
+            }
 
             (p_i, start_i) = (b_next_i, b_i);
             cured = true;
@@ -898,7 +1392,7 @@ fn cure_local_intersections<N: Index>(
 
         if p_i == start_i {
             return if cured {
-                filter_points(nodes, p_i, None, None).0
+                filter_points(nodes, p_i, None, None, reflex).0
             } else {
                 p_i
             };
@@ -926,9 +1420,9 @@ fn split_earcut(nodes: &mut Vec<Node>, start_i: NodeOffset, split_stack: &mut Ve
 
                 // filter colinear points around the cuts
                 let end_i = Some(node!(nodes, ai).next_i);
-                ai = filter_points(nodes, ai, end_i, None).0;
+                ai = filter_points(nodes, ai, end_i, None, None).0;
                 let end_i = Some(node!(nodes, ci).next_i);
-                ci = filter_points(nodes, ci, end_i, None).0;
+                ci = filter_points(nodes, ci, end_i, None, None).0;
 
                 // queue both halves for earcut, a on top so it's triangulated first
                 split_stack.extend([ci, ai]);
@@ -942,46 +1436,6 @@ fn split_earcut(nodes: &mut Vec<Node>, start_i: NodeOffset, split_stack: &mut Ve
             return;
         }
         a = a_next;
-    }
-}
-
-/// interlink polygon nodes in z-order
-fn index_curve(
-    nodes: &mut [Node],
-    start_i: NodeOffset,
-    min_x: i32,
-    min_y: i32,
-    shift: u32,
-    order: &mut Vec<(i32, NodeOffset)>,
-    scratch: &mut Vec<(i32, NodeOffset)>,
-) {
-    order.clear();
-    let mut p_i = start_i;
-    let mut p = node_mut!(nodes, p_i);
-
-    loop {
-        // `z` temporarily holds the hole block id during hole elimination.
-        p.z = z_order(p.xy, min_x, min_y, shift);
-        order.push((p.z, p_i));
-        p_i = p.next_i;
-        p = node_mut!(nodes, p_i);
-        if p_i == start_i {
-            break;
-        }
-    }
-
-    crate::sort_by_z(order, scratch);
-
-    for idx in 0..order.len() {
-        let prev_z_i = if idx > 0 {
-            Some(order[idx - 1].1)
-        } else {
-            None
-        };
-        let next_z_i = order.get(idx + 1).map(|&(_, i)| i);
-        let p = node_mut!(nodes, order[idx].1);
-        p.prev_z_i = prev_z_i;
-        p.next_z_i = next_z_i;
     }
 }
 
@@ -1006,18 +1460,23 @@ fn get_leftmost(nodes: &[Node], start_i: NodeOffset) -> (NodeOffset, &Node) {
 
 /// check if a diagonal between two polygon nodes is valid (lies in polygon interior)
 fn is_valid_diagonal(nodes: &[Node], a: &Node, b: &Node, a_next: &Node, a_prev: &Node) -> bool {
+    if a_next.index() == b.index() || a_prev.index() == b.index() {
+        return false;
+    }
+
     let b_next = node!(nodes, b.next_i);
     let b_prev = node!(nodes, b.prev_i);
-    // dones't intersect other edges
-    (((a_next.index() != b.index()) && (a_prev.index() != b.index())) && !intersects_polygon(nodes, a, b))
-        // locally visible
-        && ((locally_inside(nodes, a, b) && locally_inside(nodes, b, a) && middle_inside(nodes, a, b))
+
+    let zero_length_valid =
+        equals(a, b) && area(a_prev, a, a_next) > 0 && area(b_prev, b, b_next) > 0;
+
+    (zero_length_valid
+        || (locally_inside(nodes, a, b)
+            && locally_inside(nodes, b, a)
             // does not create opposite-facing sectors
-            && (area(a_prev, a, b_prev) != 0 || area(a, b_prev, b) != 0)
-            // special zero-length case
-            || equals(a, b)
-                && area(a_prev, a, a_next) > 0
-                && area(b_prev, b, b_next) > 0)
+            && (area(a_prev, a, b_prev) != 0 || area(a, b_prev, b) != 0)))
+        && !intersects_polygon(nodes, a, b)
+        && (zero_length_valid || middle_inside(nodes, a, b))
 }
 
 /// check if two segments intersect; optionally include collinear boundary touches
@@ -1150,6 +1609,7 @@ fn heal_bridge(
         start_i,
         Some(bridge_reverse_i),
         blocks.as_deref_mut(),
+        None,
     );
 
     // likewise, if bridge lies strictly between its prev and hole, healing would drop it
@@ -1169,7 +1629,7 @@ fn heal_bridge(
     }
 
     let end_i = Some(bridge.next_i);
-    filter_points(nodes, bridge_i, end_i, blocks).0
+    filter_points(nodes, bridge_i, end_i, blocks, None).0
 }
 
 /// check if a polygon diagonal is locally inside the polygon
@@ -1459,6 +1919,7 @@ fn filter_points(
     start_i: NodeOffset,
     end_i: Option<NodeOffset>,
     mut blocks: Option<&mut HoleBlockIndex>,
+    mut reflex: Option<(&mut ReflexBlockIndex, bool, i32, i32, u32)>,
 ) -> (NodeOffset, bool) {
     let full = end_i.is_none();
     let mut end_i = end_i.unwrap_or(start_i);
@@ -1481,7 +1942,24 @@ fn filter_points(
                 let prev = node!(nodes, p.prev_i);
                 blocks.grow(prev.z as usize, p_next.xy);
             }
-            let (prev_i, _) = remove_node(nodes, p.link_info());
+            let (prev_i, next_i) = (p.prev_i, p.next_i);
+            if let Some((reflex, hashed, ..)) = reflex.as_mut() {
+                if *hashed {
+                    reflex.remove(nodes, p_i);
+                } else {
+                    reflex.remove_flat(nodes, p_i);
+                }
+            }
+            remove_node(nodes, prev_i, next_i);
+            if let Some((reflex, hashed, min_x, min_y, shift)) = reflex.as_mut() {
+                if *hashed {
+                    reflex.refresh_vertex(nodes, prev_i, *min_x, *min_y, *shift);
+                    reflex.refresh_vertex(nodes, next_i, *min_x, *min_y, *shift);
+                } else {
+                    reflex.refresh_vertex_flat(nodes, prev_i);
+                    reflex.refresh_vertex_flat(nodes, next_i);
+                }
+            }
             p_i = prev_i;
             again = true;
         } else if full || p_i != end_i {
@@ -1549,28 +2027,10 @@ fn insert_node(
     p_i
 }
 
-fn remove_node(nodes: &mut [Node], pl: LinkInfo) -> (NodeOffset, NodeOffset) {
-    let prev = node_mut!(nodes, pl.prev_i);
-    prev.next_i = pl.next_i;
-    if let Some(prev_z_i) = pl.prev_z_i {
-        if prev_z_i == pl.prev_i {
-            prev.next_z_i = pl.next_z_i;
-        } else {
-            node_mut!(nodes, prev_z_i).next_z_i = pl.next_z_i;
-        }
-    }
-
-    let next = node_mut!(nodes, pl.next_i);
-    next.prev_i = pl.prev_i;
-    if let Some(next_z_i) = pl.next_z_i {
-        if next_z_i == pl.next_i {
-            next.prev_z_i = pl.prev_z_i;
-        } else {
-            node_mut!(nodes, next_z_i).prev_z_i = pl.prev_z_i;
-        }
-    }
-
-    (pl.prev_i, pl.next_i)
+#[inline(always)]
+fn remove_node(nodes: &mut [Node], prev_i: NodeOffset, next_i: NodeOffset) {
+    node_mut!(nodes, prev_i).next_i = next_i;
+    node_mut!(nodes, next_i).prev_i = prev_i;
 }
 
 #[inline]
@@ -1584,10 +2044,11 @@ fn input_bbox(data: &[[i32; 2]]) -> InputBbox {
 
 /// z-order of a point given coords, origin, and a right-shift to normalize
 /// coordinates into the 15-bit z-order range.
+#[inline(always)]
 fn z_order(xy: [i32; 2], min_x: i32, min_y: i32, shift: u32) -> i32 {
     // coords are transformed into non-negative 15-bit integer range
-    let mut x = (((xy[0] as i64) - (min_x as i64)) >> shift) as u32 & 0x7FFF;
-    let mut y = (((xy[1] as i64) - (min_y as i64)) >> shift) as u32 & 0x7FFF;
+    let mut x = (((xy[0] as i64) - (min_x as i64)) >> shift).clamp(0, 0x7FFF) as u32;
+    let mut y = (((xy[1] as i64) - (min_y as i64)) >> shift).clamp(0, 0x7FFF) as u32;
 
     x = (x | (x << 8)) & 0x00FF00FF;
     x = (x | (x << 4)) & 0x0F0F0F0F;
@@ -1686,6 +2147,8 @@ pub struct EarcutI32 {
     /// halves of split polygons waiting to be triangulated, so deeply nested
     /// splits don't grow the call stack
     split_stack: Vec<NodeOffset>,
+    witnesses: Vec<Option<NodeOffset>>,
+    reflex_index: ReflexBlockIndex,
     rings_area: i64,
     triangles_area: i64,
     hole_blocks: HoleBlockIndex,
@@ -1707,6 +2170,8 @@ impl EarcutI32 {
             sort_queue: Vec::new(),
             sort_scratch: Vec::new(),
             split_stack: Vec::new(),
+            witnesses: Vec::new(),
+            reflex_index: ReflexBlockIndex::new(),
             rings_area: 0,
             triangles_area: 0,
             hole_blocks: HoleBlockIndex::new(),
@@ -1801,17 +2266,33 @@ impl EarcutI32 {
         if data.is_empty() {
             return;
         }
-        let bbox = input_bbox(data);
+        let has_holes = !hole_indices.is_empty();
+        let outer_len = if has_holes {
+            hole_indices[0].into_usize()
+        } else {
+            data.len()
+        };
+        let (outer_bbox, full_bbox) = if has_holes && outer_len > 0 && outer_len < data.len() {
+            let ob = input_bbox(&data[..outer_len]);
+            let mut fb = ob;
+            for &xy in &data[outer_len..] {
+                fb.update(xy);
+            }
+            (ob, fb)
+        } else {
+            let b = input_bbox(data);
+            (b, b)
+        };
         assert!(
-            bbox.min_x >= -MAX_ABS_COORD
-                && bbox.max_x <= MAX_ABS_COORD
-                && bbox.min_y >= -MAX_ABS_COORD
-                && bbox.max_y <= MAX_ABS_COORD,
+            full_bbox.min_x >= -MAX_ABS_COORD
+                && full_bbox.max_x <= MAX_ABS_COORD
+                && full_bbox.min_y >= -MAX_ABS_COORD
+                && full_bbox.max_y <= MAX_ABS_COORD,
             "EarcutI32 coordinate out of range: bbox ({}, {})..=({}, {}) exceeds [-2^19, 2^19]",
-            bbox.min_x,
-            bbox.min_y,
-            bbox.max_x,
-            bbox.max_y
+            full_bbox.min_x,
+            full_bbox.min_y,
+            full_bbox.max_x,
+            full_bbox.max_y
         );
         if data.len() < 3 {
             return;
@@ -1820,7 +2301,7 @@ impl EarcutI32 {
 
         triangles_out.reserve(data.len().saturating_mul(3));
         self.reset(data.len() / 2 * 3);
-        self.run::<N>(data, hole_indices, triangles_out, bbox);
+        self.run::<N>(data, hole_indices, triangles_out, outer_bbox);
     }
 
     #[inline]
@@ -1829,7 +2310,7 @@ impl EarcutI32 {
         data: &[[i32; 2]],
         hole_indices: &[N],
         triangles_out: &mut Vec<N>,
-        full_bbox: InputBbox,
+        outer_bbox: InputBbox,
     ) {
         let has_holes = !hole_indices.is_empty();
         let outer_len = if has_holes {
@@ -1853,19 +2334,14 @@ impl EarcutI32 {
         let mut min_y = 0i32;
         let mut shift = NO_HASH;
         let mut small_path = false;
-        let need_bbox = data.len() > 80 || !has_holes;
+        let need_bbox = data.len() > 160 || !has_holes;
         if need_bbox {
-            let bbox = if has_holes {
-                input_bbox(&data[..outer_len])
-            } else {
-                full_bbox
-            };
-            min_x = bbox.min_x;
-            min_y = bbox.min_y;
-            let range_x = i64::from(bbox.max_x) - i64::from(bbox.min_x);
-            let range_y = i64::from(bbox.max_y) - i64::from(bbox.min_y);
+            min_x = outer_bbox.min_x;
+            min_y = outer_bbox.min_y;
+            let range_x = i64::from(outer_bbox.max_x) - i64::from(outer_bbox.min_x);
+            let range_y = i64::from(outer_bbox.max_y) - i64::from(outer_bbox.min_y);
             let range = range_x.max(range_y);
-            if data.len() > 80 && range > 0 {
+            if data.len() > 160 && range > 0 {
                 shift = shift_for_z_order(range);
             }
             if !has_holes && shift == NO_HASH {
@@ -1887,6 +2363,8 @@ impl EarcutI32 {
                 &mut self.sort_queue,
                 &mut self.sort_scratch,
                 &mut self.split_stack,
+                &mut self.witnesses,
+                &mut self.reflex_index,
             );
             self.triangles_area += area;
             start_i = self.split_stack.pop();
@@ -1926,8 +2404,8 @@ impl EarcutI32 {
         if let Some(li) = last_i {
             let last = node!(self.nodes, li);
             if equals(last, node!(self.nodes, last.next_i)) {
-                let ll = last.link_info();
-                let (_, next_i) = remove_node(&mut self.nodes, ll);
+                let (prev_i, next_i) = (last.prev_i, last.next_i);
+                remove_node(&mut self.nodes, prev_i, next_i);
                 last_i = Some(next_i);
             }
         }
@@ -1995,7 +2473,7 @@ impl EarcutI32 {
             let q = self.queue[i].0;
             outer_node_i = eliminate_hole(&mut self.nodes, q, outer_node_i, &mut self.hole_blocks);
         }
-        filter_points(&mut self.nodes, outer_node_i, None, None).0
+        filter_points(&mut self.nodes, outer_node_i, None, None, None).0
     }
 }
 
