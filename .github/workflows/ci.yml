@@ -15,6 +15,24 @@ permissions:
   contents: read
 
 jobs:
+  kani:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: model-checking/kani-github-action@v1
+        with:
+          kani-version: '0.69.0'
+          args: '--harness node_proofs --output-format terse'
+
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - run: cargo +nightly miri test --lib -- node_link_aliasing --exact
+
   test:
     runs-on: ubuntu-latest
     strategy:

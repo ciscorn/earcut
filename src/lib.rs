@@ -35,6 +35,8 @@ macro_rules! node_mut {
 }
 
 pub mod int;
+#[cfg(kani)]
+mod node_proofs;
 pub mod utils3d;
 
 /// Index of a vertex
@@ -2235,4 +2237,30 @@ fn refine_edge_is_legal<T: Float>(a: [T; 2], b: [T; 2], c: [T; 2], p: [T; 2]) ->
         return true;
     }
     determinant <= limit
+}
+
+// Run in isolation with cargo +nightly miri test --lib -- node_link_aliasing --exact
+#[test]
+fn node_link_aliasing() {
+    let mut nodes = Vec::with_capacity(5);
+    nodes.push(Node::new(0, [0.0_f64; 2]));
+    let a = insert_node(&mut nodes, 0, [0., 0.], None);
+    let b = insert_node(&mut nodes, 1, [1., 0.], Some(a));
+    let c = insert_node(&mut nodes, 2, [1., 1.], Some(b));
+    let d = insert_node(&mut nodes, 3, [0., 1.], Some(c));
+
+    // Splitting grows the buffer. Reuse the original offsets on triangle ABD.
+    split_polygon(&mut nodes, b, d);
+    let nodes = nodes.as_mut_slice();
+    index_curve(nodes, a, 0., 0., 1., &mut Vec::new(), &mut Vec::new());
+
+    // Removing B writes both ring and Z links on the same two neighbors.
+    let links = node!(nodes, b).link_info();
+    assert_eq!((links.prev_i, links.next_i), (a, d));
+    assert_eq!((links.prev_z_i, links.next_z_i), (Some(a), Some(d)));
+    remove_node(nodes, links);
+    assert_eq!(node!(nodes, a).next_i, d);
+    assert_eq!(node!(nodes, a).next_z_i, Some(d));
+    assert_eq!(node!(nodes, d).prev_i, a);
+    assert_eq!(node!(nodes, d).prev_z_i, Some(a));
 }
