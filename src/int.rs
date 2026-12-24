@@ -6,7 +6,7 @@
 use alloc::vec::Vec;
 use core::{cmp::Ordering, num::NonZeroU32, ptr};
 
-use crate::node_offset;
+use crate::{REFLEX_BLOCK_SHIFT, REFLEX_BLOCK_SIZE, bbox_mask, node_offset};
 
 /// Largest permitted absolute coordinate value on each axis.
 const MAX_ABS_COORD: i32 = 1 << 19;
@@ -176,8 +176,6 @@ struct Node {
     next_i: NodeOffset,
 }
 
-const REFLEX_BLOCK_SHIFT: usize = 4;
-const REFLEX_BLOCK_SIZE: usize = 1 << REFLEX_BLOCK_SHIFT;
 const NOT_IN_REFLEX_INDEX: i32 = -1;
 
 #[inline(always)]
@@ -614,11 +612,13 @@ impl ReflexBlockIndex {
                 let [bx0, by0, bx1, by1] = block.bbox;
                 if (bx1 >= x0) & (bx0 <= x1) & (by1 >= y0) & (by0 <= y1) {
                     let base = (start_blk + offset) << REFLEX_BLOCK_SHIFT;
-                    let end = base + block.len as usize;
-                    for (k, &xy) in self.coords[base..end].iter().enumerate() {
-                        if ((xy[0] >= x0) & (xy[0] <= x1) & (xy[1] >= y0) & (xy[1] <= y1))
-                            && point_in_triangle_except_first(a_xy, b_xy, c_xy, xy)
-                        {
+                    let coords = &self.coords[base..base + REFLEX_BLOCK_SIZE];
+                    let mut mask = bbox_mask(coords, [x0, y0, x1, y1], block.len);
+                    while mask != 0 {
+                        let k = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let xy = coords[k];
+                        if point_in_triangle_except_first(a_xy, b_xy, c_xy, xy) {
                             let n_i = self.node_offs[base + k];
                             let n = node!(nodes, n_i);
                             if !ptr::eq(n, c)
