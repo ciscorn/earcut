@@ -75,15 +75,35 @@ fn panic_message(payload: Box<dyn Any + Send>) -> String {
 }
 
 #[test]
+fn exact_at_scan_boundaries() {
+    // With no holes, the dummy node brings 19 input vertices to 20 nodes.
+    // The z-order threshold uses the input length directly.
+    for n in [19usize, 20, 160, 161] {
+        let mut polygon = random_monotone_polygon(&mut fastrand::Rng::with_seed(SEED), n / 2);
+        if n % 2 == 1 {
+            // Extend the left side without crossing either chain.
+            polygon.push([-LIMIT, 0]);
+        }
+        assert_eq!(polygon.len(), n);
+        assert_exact_triangulation(&polygon, &[], &format!("{n} vertices"));
+        let floats: Vec<_> = polygon.iter().map(|p| p.map(f64::from)).collect();
+        let mut indices = Vec::<u32>::new();
+        earcut::Earcut::new().earcut_slice(&floats, &[], &mut indices);
+        assert_eq!(earcut::deviation(floats, &[], &indices), 0.0);
+    }
+}
+
+#[test]
 fn exact_for_random_simple_polygons_at_domain_extremes() {
     let mut rng = fastrand::Rng::with_seed(SEED);
 
     for iteration in 0..256 {
-        // Alternates below and above the 80-vertex z-order hashing threshold.
+        // Each chain contributes half of the vertices. Alternate between
+        // rings of at most 160 vertices and rings that use z-order hashing.
         let points_per_chain = if iteration % 2 == 0 {
-            3 + rng.usize(0..35)
+            rng.usize(3..=80)
         } else {
-            41 + rng.usize(0..55)
+            rng.usize(81..=95)
         };
         let mut polygon = random_monotone_polygon(&mut rng, points_per_chain);
         let quarter_turns = iteration % 4;

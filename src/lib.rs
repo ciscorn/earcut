@@ -143,6 +143,14 @@ struct Node<T: Float> {
     next_i: NodeOffset,
 }
 
+// The linear scan limit counts allocated nodes, including the dummy node
+// and any duplicates created by hole bridges. Z-order uses input vertices.
+const LINEAR_MAX_NODES: usize = 20;
+const Z_ORDER_THRESHOLD: usize = 160;
+const MODE_LINEAR: u8 = 0;
+const MODE_FLAT: u8 = 1;
+const MODE_BLOCKED: u8 = 2;
+
 const REFLEX_BLOCK_SHIFT: usize = 4;
 const REFLEX_BLOCK_SIZE: usize = 1 << REFLEX_BLOCK_SHIFT;
 const NOT_IN_REFLEX_INDEX: i32 = -1;
@@ -1197,7 +1205,7 @@ impl<T: Float> Earcut<T> {
         let mut inv_size = T::zero();
 
         // if the shape is large enough, we'll use z-order blocked reflex indexing later; calculate polygon bbox
-        if data.len() > 160 {
+        if data.len() > Z_ORDER_THRESHOLD {
             let [x0, y0] = data[0];
             let (mut mnx, mut mny, mut mxx, mut mxy) = (x0, y0, x0, y0);
             for &[x, y] in &data[1..outer_len] {
@@ -1373,11 +1381,8 @@ fn earcut_linked<T: Float, N: Index>(
     witnesses: &mut Vec<Option<NodeOffset>>,
     reflex_index: &mut ReflexBlockIndex<T>,
 ) -> T {
-    // Mode: 0 = direct linear `is_ear` (tiny rings <= 12 nodes),
-    //       1 = flat unsorted reflex list (medium rings 13..=80 nodes),
-    //       2 = z-order blocked reflex index (large rings > 80 nodes).
     if inv_size != T::zero() {
-        earcut_linked_impl::<T, N, 2>(
+        earcut_linked_impl::<T, N, MODE_BLOCKED>(
             nodes,
             ear_i,
             triangles,
@@ -1390,8 +1395,8 @@ fn earcut_linked<T: Float, N: Index>(
             witnesses,
             reflex_index,
         )
-    } else if nodes.len() > 20 {
-        earcut_linked_impl::<T, N, 1>(
+    } else if nodes.len() > LINEAR_MAX_NODES {
+        earcut_linked_impl::<T, N, MODE_FLAT>(
             nodes,
             ear_i,
             triangles,
@@ -1405,7 +1410,7 @@ fn earcut_linked<T: Float, N: Index>(
             reflex_index,
         )
     } else {
-        earcut_linked_impl::<T, N, 0>(
+        earcut_linked_impl::<T, N, MODE_LINEAR>(
             nodes,
             ear_i,
             triangles,
@@ -1456,11 +1461,13 @@ fn earcut_linked_impl<T: Float, N: Index, const MODE: u8>(
     witnesses: &mut Vec<Option<NodeOffset>>,
     reflex_index: &mut ReflexBlockIndex<T>,
 ) -> T {
+    let indexed = MODE != MODE_LINEAR;
+    let blocked = MODE == MODE_BLOCKED;
     let mut ear_i = ear_i;
 
-    // Build the reflex index when MODE > 0; returns true if the ring is strictly convex.
+    // Build the selected reflex index; returns true if the ring is strictly convex.
     let mut convex = match MODE {
-        2 => reflex_index.build(
+        MODE_BLOCKED => reflex_index.build(
             nodes,
             ear_i,
             min_x,
@@ -1470,7 +1477,7 @@ fn earcut_linked_impl<T: Float, N: Index, const MODE: u8>(
             sort_scratch,
             witnesses,
         ),
-        1 => reflex_index.build_flat(nodes, ear_i, witnesses),
+        MODE_FLAT => reflex_index.build_flat(nodes, ear_i, witnesses),
         _ => false,
     };
 
@@ -1491,8 +1498,8 @@ fn earcut_linked_impl<T: Float, N: Index, const MODE: u8>(
         let prev = node!(nodes, prev_i);
         let next = node!(nodes, ni);
         let ear_area = area(prev, ear, next);
-        if MODE > 0 && just_clipped && !convex {
-            if MODE == 2 {
+        if indexed && just_clipped && !convex {
+            if blocked {
                 reflex_index.update_vertex(nodes, ear_i, ear_area, min_x, min_y, inv_size);
             } else {
                 reflex_index.update_vertex_flat(nodes, ear_i, ear_area);
@@ -1509,14 +1516,14 @@ fn earcut_linked_impl<T: Float, N: Index, const MODE: u8>(
         let is_valid_ear = if ear_area < T::zero() {
             if convex {
                 true
-            } else if MODE > 0 {
+            } else if indexed {
                 let w_slot = node_idx::<Node<T>>(ear_i);
                 if let Some(w_i) = witnesses[w_slot]
                     && witness_still_blocks(nodes, prev, ear, next, w_i)
                 {
                     false
                 } else {
-                    let blocker = if MODE == 2 {
+                    let blocker = if blocked {
                         reflex_index.find_blocker(nodes, prev, ear, next, min_x, min_y, inv_size)
                     } else {
                         reflex_index.find_blocker_flat(nodes, prev, ear, next)
@@ -1546,10 +1553,10 @@ fn earcut_linked_impl<T: Float, N: Index, const MODE: u8>(
             ]);
 
             remove_node(nodes, prev_i, ni);
-            if MODE > 0 && !convex {
+            if indexed && !convex {
                 let prev = node!(nodes, prev_i);
                 let prev_area = area(node!(nodes, prev.prev_i), prev, node!(nodes, ni));
-                if MODE == 2 {
+                if blocked {
                     reflex_index.update_vertex(nodes, prev_i, prev_area, min_x, min_y, inv_size);
                 } else {
                     reflex_index.update_vertex_flat(nodes, prev_i, prev_area);
@@ -1566,9 +1573,9 @@ fn earcut_linked_impl<T: Float, N: Index, const MODE: u8>(
             continue;
         }
 
-        if MODE > 0 && convex {
+        if indexed && convex {
             // Only possible on self-intersecting rings where every initial vertex had negative area.
-            convex = if MODE == 2 {
+            convex = if blocked {
                 reflex_index.build(
                     nodes,
                     ear_i,
@@ -1591,8 +1598,8 @@ fn earcut_linked_impl<T: Float, N: Index, const MODE: u8>(
         if ear_i == stop_i {
             // Filtering a point can expose another removable point or a new
             // ear, so keep clipping while filtering makes progress.
-            let reflex_opt = if MODE > 0 && !convex {
-                Some((&mut *reflex_index, MODE == 2, min_x, min_y, inv_size))
+            let reflex_opt = if indexed && !convex {
+                Some((&mut *reflex_index, blocked, min_x, min_y, inv_size))
             } else {
                 None
             };
@@ -1606,8 +1613,8 @@ fn earcut_linked_impl<T: Float, N: Index, const MODE: u8>(
             // Cure local self-intersections once before falling back to a
             // polygon split.
             if !cured {
-                let reflex_opt = if MODE > 0 && !convex {
-                    Some((&mut *reflex_index, MODE == 2, min_x, min_y, inv_size))
+                let reflex_opt = if indexed && !convex {
+                    Some((&mut *reflex_index, blocked, min_x, min_y, inv_size))
                 } else {
                     None
                 };
