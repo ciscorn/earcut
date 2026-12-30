@@ -570,6 +570,151 @@ fn twice_wound_ring_rebuilds_reflex_index() {
 }
 
 #[test]
+fn reuse_across_modes_holes_splits_and_degenerates() {
+    // Build a >160-vertex notched ring with 6 holes (exercises MODE 2 reflex
+    // blocks, HoleBlockIndex, and witness caching).
+    let mut mode2_with_holes: Vec<[i32; 2]> = Vec::new();
+    for i in 0..40 {
+        let x = i * 20;
+        mode2_with_holes.push([x, 0]);
+        mode2_with_holes.push([x + 10, 4]);
+    }
+    mode2_with_holes.push([800, 0]);
+    mode2_with_holes.push([800, 200]);
+    for i in (0..40).rev() {
+        let x = i * 20;
+        mode2_with_holes.push([x + 10, 196]);
+        mode2_with_holes.push([x, 200]);
+    }
+    let mut mode2_holes: Vec<u32> = Vec::new();
+    for h in 0..6 {
+        let x = 40 + h * 120;
+        let y = 50 + (h % 2) * 40;
+        mode2_holes.push(mode2_with_holes.len() as u32);
+        mode2_with_holes.extend([[x, y], [x, y + 30], [x + 40, y + 30], [x + 40, y]]);
+    }
+    assert!(mode2_with_holes.len() > 160);
+
+    // Twice-wound >160-vertex ring (exercises convex->reflex rebuild & splits in MODE 2).
+    let mode2_twice: Vec<[i32; 2]> = (0..82).map(|x| [x, x * x]).collect::<Vec<_>>().repeat(2);
+    assert!(mode2_twice.len() > 160);
+
+    // Medium concave ring with 2 holes (exercises MODE 1 flat reflex list & HoleBlockIndex).
+    let mut mode1_with_holes: Vec<[i32; 2]> = Vec::new();
+    for i in 0..6 {
+        mode1_with_holes.push([i * 20, 0]);
+        mode1_with_holes.push([i * 20 + 10, 4]);
+    }
+    mode1_with_holes.extend([[120, 0], [120, 100], [0, 100]]);
+    let h1 = mode1_with_holes.len() as u32;
+    mode1_with_holes.extend([[20, 20], [20, 40], [40, 40], [40, 20]]);
+    let h2 = mode1_with_holes.len() as u32;
+    mode1_with_holes.extend([[60, 50], [60, 80], [90, 80], [90, 50]]);
+    let mode1_holes = vec![h1, h2];
+    assert!((21..=160).contains(&mode1_with_holes.len()));
+
+    // Twice-wound medium ring (exercises MODE 1 convex->reflex rebuild & splits).
+    let mode1_twice: Vec<[i32; 2]> = (0..12).map(|x| [x, x * x]).collect::<Vec<_>>().repeat(2);
+
+    // Small ring with 1 hole (exercises MODE 0 linear path & direct bridge scan).
+    let mode0_with_hole: Vec<[i32; 2]> = vec![
+        [0, 0],
+        [100, 0],
+        [100, 100],
+        [0, 100],
+        [20, 20],
+        [20, 60],
+        [60, 60],
+        [60, 20],
+    ];
+    let mode0_holes = vec![4u32];
+
+    // Tiny triangle and collapsed degenerate ring.
+    let mode0_tri: Vec<[i32; 2]> = vec![[0, 0], [10, 0], [0, 10]];
+    let collapsed: Vec<[i32; 2]> = vec![[5, 5]; 5];
+
+    type ReuseCase<'a> = (&'a [[i32; 2]], &'a [u32], bool);
+    let sequence: [ReuseCase<'_>; 8] = [
+        (&mode2_with_holes, &mode2_holes, true),
+        (&mode2_twice, &[], true),
+        (&mode1_with_holes, &mode1_holes, true),
+        (&mode1_twice, &[], true),
+        (&mode0_with_hole, &mode0_holes, true),
+        (&collapsed, &[], false),
+        (&mode0_tri, &[], true),
+        (&mode2_with_holes, &mode2_holes, true),
+    ];
+
+    let mut earcut_f64 = Earcut::<f64>::new();
+    let mut earcut_f32 = Earcut::<f32>::new();
+    let mut earcut_i32 = EarcutI32::new();
+    let mut out_f64 = Vec::<u32>::new();
+    let mut out_f32 = Vec::<u32>::new();
+    let mut out_i32 = Vec::<u32>::new();
+    let mut fresh = Vec::<u32>::new();
+
+    for &(pts_i, holes, expect_nonempty) in &sequence {
+        let pts_f64: Vec<[f64; 2]> = pts_i.iter().map(|&[x, y]| [x as f64, y as f64]).collect();
+        let pts_f32: Vec<[f32; 2]> = pts_i.iter().map(|&[x, y]| [x as f32, y as f32]).collect();
+
+        earcut_f64.earcut_slice(&pts_f64, holes, &mut out_f64);
+        Earcut::<f64>::new().earcut_slice(&pts_f64, holes, &mut fresh);
+        assert_eq!(out_f64, fresh);
+        assert_eq!(!out_f64.is_empty(), expect_nonempty);
+        assert_eq!(deviation(pts_f64.iter().copied(), holes, &out_f64), 0.0);
+
+        earcut_f32.earcut_slice(&pts_f32, holes, &mut out_f32);
+        Earcut::<f32>::new().earcut_slice(&pts_f32, holes, &mut fresh);
+        assert_eq!(out_f32, fresh);
+        assert_eq!(!out_f32.is_empty(), expect_nonempty);
+
+        earcut_i32.earcut_slice(pts_i, holes, &mut out_i32);
+        EarcutI32::new().earcut_slice(pts_i, holes, &mut fresh);
+        assert_eq!(out_i32, fresh);
+        assert_eq!(!out_i32.is_empty(), expect_nonempty);
+        assert_eq!(int_deviation(pts_i.iter().copied(), holes, &out_i32), 0);
+    }
+
+    // Exercise non-finite coordinates on reused float instances (populates
+    // `reflex_index.non_finite`), then follow with a clean MODE 1 polygon
+    // to ensure no stale offsets survive.
+    let mut non_finite_f64: Vec<[f64; 2]> = mode1_with_holes
+        .iter()
+        .map(|&[x, y]| [x as f64, y as f64])
+        .collect();
+    non_finite_f64[5] = [f64::NAN, 10.0];
+    non_finite_f64[9] = [f64::INFINITY, -5.0];
+    earcut_f64.earcut_slice(&non_finite_f64, &mode1_holes, &mut out_f64);
+
+    let non_finite_f32: Vec<[f32; 2]> = non_finite_f64
+        .iter()
+        .map(|&[x, y]| [x as f32, y as f32])
+        .collect();
+    earcut_f32.earcut_slice(&non_finite_f32, &mode1_holes, &mut out_f32);
+
+    let clean_f64: Vec<[f64; 2]> = mode1_with_holes
+        .iter()
+        .map(|&[x, y]| [x as f64, y as f64])
+        .collect();
+    let clean_f32: Vec<[f32; 2]> = mode1_with_holes
+        .iter()
+        .map(|&[x, y]| [x as f32, y as f32])
+        .collect();
+
+    earcut_f64.earcut_slice(&clean_f64, &mode1_holes, &mut out_f64);
+    Earcut::<f64>::new().earcut_slice(&clean_f64, &mode1_holes, &mut fresh);
+    assert_eq!(out_f64, fresh);
+    assert_eq!(
+        deviation(clean_f64.iter().copied(), &mode1_holes, &out_f64),
+        0.0
+    );
+
+    earcut_f32.earcut_slice(&clean_f32, &mode1_holes, &mut out_f32);
+    Earcut::<f32>::new().earcut_slice(&clean_f32, &mode1_holes, &mut fresh);
+    assert_eq!(out_f32, fresh);
+}
+
+#[test]
 fn test_large_convex_polygon() {
     // a strictly convex ring skips the point checks of ear slicing; with them, each
     // hashed check of its fan of long triangles scans a large part of the ring
