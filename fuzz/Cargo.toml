@@ -1,0 +1,21 @@
+[package]
+name = "earcut-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+earcut = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "triangulate"
+path = "fuzz_targets/triangulate.rs"
+test = false
+doc = false
+bench = false
