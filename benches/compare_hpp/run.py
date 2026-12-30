@@ -113,7 +113,7 @@ def main():
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     out = (args.output or ROOT / "target/hpp-comparison" / stamp).resolve()
     out.mkdir(parents=True, exist_ok=False)
-    paths = [ROOT / "Cargo.toml", ROOT / "src/lib.rs", ROOT / "src/int.rs", ROOT / "src/utils3d.rs",
+    paths = [ROOT / "Cargo.toml", *sorted((ROOT / "src").rglob("*.rs")),
              ROOT / "benches/tiles-fixture.bin", ROOT / "benches/tiles_fixture.rs",
              ROOT / "benches/benchmark.rs", ROOT / "benches/bench_tiles.rs", header,
              HERE / "main.rs", HERE / "compare.cpp", HERE / "Cargo.toml", HERE / "run.py"]

@@ -6,7 +6,10 @@
 use alloc::vec::Vec;
 use core::{cmp::Ordering, num::NonZeroU32, ptr};
 
-use crate::{REFLEX_BLOCK_SHIFT, REFLEX_BLOCK_SIZE, bbox_mask, node_offset};
+use crate::{
+    LINEAR_MAX_NODES, MODE_BLOCKED, MODE_FLAT, MODE_LINEAR, REFLEX_BLOCK_SHIFT, REFLEX_BLOCK_SIZE,
+    Z_ORDER_THRESHOLD, bbox_mask, node_offset,
+};
 
 /// Largest permitted absolute coordinate value on each axis.
 const MAX_ABS_COORD: i32 = 1 << 19;
@@ -1046,7 +1049,7 @@ fn earcut_linked<N: Index>(
     reflex_index: &mut ReflexBlockIndex,
 ) -> i64 {
     if shift != NO_HASH {
-        earcut_linked_impl::<N, 2>(
+        earcut_linked_impl::<N, MODE_BLOCKED>(
             nodes,
             ear_i,
             triangles,
@@ -1060,8 +1063,8 @@ fn earcut_linked<N: Index>(
             witnesses,
             reflex_index,
         )
-    } else if nodes.len() > 20 {
-        earcut_linked_impl::<N, 1>(
+    } else if nodes.len() > LINEAR_MAX_NODES {
+        earcut_linked_impl::<N, MODE_FLAT>(
             nodes,
             ear_i,
             triangles,
@@ -1076,7 +1079,7 @@ fn earcut_linked<N: Index>(
             reflex_index,
         )
     } else {
-        earcut_linked_impl::<N, 0>(
+        earcut_linked_impl::<N, MODE_LINEAR>(
             nodes,
             ear_i,
             triangles,
@@ -1108,10 +1111,12 @@ fn earcut_linked_impl<N: Index, const MODE: u8>(
     witnesses: &mut Vec<Option<NodeOffset>>,
     reflex_index: &mut ReflexBlockIndex,
 ) -> i64 {
+    let indexed = MODE != MODE_LINEAR;
+    let blocked = MODE == MODE_BLOCKED;
     let mut ear_i = ear_i;
 
     let mut convex = match MODE {
-        2 => reflex_index.build(
+        MODE_BLOCKED => reflex_index.build(
             nodes,
             ear_i,
             min_x,
@@ -1121,7 +1126,7 @@ fn earcut_linked_impl<N: Index, const MODE: u8>(
             sort_scratch,
             witnesses,
         ),
-        1 => reflex_index.build_flat(nodes, ear_i, witnesses),
+        MODE_FLAT => reflex_index.build_flat(nodes, ear_i, witnesses),
         _ => false,
     };
 
@@ -1141,8 +1146,8 @@ fn earcut_linked_impl<N: Index, const MODE: u8>(
         let prev = node!(nodes, prev_i);
         let next = node!(nodes, ni);
         let ear_area = area(prev, ear, next);
-        if MODE > 0 && just_clipped && !convex {
-            if MODE == 2 {
+        if indexed && just_clipped && !convex {
+            if blocked {
                 reflex_index.update_vertex(nodes, ear_i, ear_area, min_x, min_y, shift);
             } else {
                 reflex_index.update_vertex_flat(nodes, ear_i, ear_area);
@@ -1159,14 +1164,14 @@ fn earcut_linked_impl<N: Index, const MODE: u8>(
         let is_valid_ear = if ear_area < 0 {
             if convex {
                 true
-            } else if MODE > 0 {
+            } else if indexed {
                 let w_slot = node_idx(ear_i);
                 if let Some(w_i) = witnesses[w_slot]
                     && witness_still_blocks(nodes, prev, ear, next, w_i)
                 {
                     false
                 } else {
-                    let blocker = if MODE == 2 {
+                    let blocker = if blocked {
                         reflex_index.find_blocker(nodes, prev, ear, next, min_x, min_y, shift)
                     } else {
                         reflex_index.find_blocker_flat(nodes, prev, ear, next, small_path)
@@ -1197,10 +1202,10 @@ fn earcut_linked_impl<N: Index, const MODE: u8>(
             ]);
 
             remove_node(nodes, prev_i, ni);
-            if MODE > 0 && !convex {
+            if indexed && !convex {
                 let prev = node!(nodes, prev_i);
                 let prev_area = area(node!(nodes, prev.prev_i), prev, node!(nodes, ni));
-                if MODE == 2 {
+                if blocked {
                     reflex_index.update_vertex(nodes, prev_i, prev_area, min_x, min_y, shift);
                 } else {
                     reflex_index.update_vertex_flat(nodes, prev_i, prev_area);
@@ -1216,8 +1221,8 @@ fn earcut_linked_impl<N: Index, const MODE: u8>(
             continue;
         }
 
-        if MODE > 0 && convex {
-            convex = if MODE == 2 {
+        if indexed && convex {
+            convex = if blocked {
                 reflex_index.build(
                     nodes,
                     ear_i,
@@ -1236,8 +1241,8 @@ fn earcut_linked_impl<N: Index, const MODE: u8>(
         }
         ear_i = ni;
         if ear_i == stop_i {
-            let reflex_opt = if MODE > 0 && !convex {
-                Some((&mut *reflex_index, MODE == 2, min_x, min_y, shift))
+            let reflex_opt = if indexed && !convex {
+                Some((&mut *reflex_index, blocked, min_x, min_y, shift))
             } else {
                 None
             };
@@ -1249,8 +1254,8 @@ fn earcut_linked_impl<N: Index, const MODE: u8>(
             }
 
             if !cured {
-                let reflex_opt = if MODE > 0 && !convex {
-                    Some((&mut *reflex_index, MODE == 2, min_x, min_y, shift))
+                let reflex_opt = if indexed && !convex {
+                    Some((&mut *reflex_index, blocked, min_x, min_y, shift))
                 } else {
                     None
                 };
@@ -2334,14 +2339,14 @@ impl EarcutI32 {
         let mut min_y = 0i32;
         let mut shift = NO_HASH;
         let mut small_path = false;
-        let need_bbox = data.len() > 160 || !has_holes;
+        let need_bbox = data.len() > Z_ORDER_THRESHOLD || !has_holes;
         if need_bbox {
             min_x = outer_bbox.min_x;
             min_y = outer_bbox.min_y;
             let range_x = i64::from(outer_bbox.max_x) - i64::from(outer_bbox.min_x);
             let range_y = i64::from(outer_bbox.max_y) - i64::from(outer_bbox.min_y);
             let range = range_x.max(range_y);
-            if data.len() > 160 && range > 0 {
+            if data.len() > Z_ORDER_THRESHOLD && range > 0 {
                 shift = shift_for_z_order(range);
             }
             if !has_holes && shift == NO_HASH {
