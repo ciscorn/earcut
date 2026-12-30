@@ -85,6 +85,8 @@ impl<T: Copy, B: Bounds<T>> HoleBlockIndex<T, B> {
 
     /// Index the ring run `head..stop`; `head == stop` means the whole ring.
     /// Returns the last new block; the caller places the new blocks in chunks.
+    // Keep the segment walk out of the hole merge loop for both coordinate types.
+    #[inline(never)]
     fn index_segment(
         &mut self,
         nodes: &mut [Node<T>],
