@@ -1,0 +1,27 @@
+name: Fuzz
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 3 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  triangulate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install cargo-fuzz --locked
+      - run: python3 fuzz/seed.py
+      - run: cargo +nightly fuzz run triangulate -- -max_total_time=300 -max_len=4112 -timeout=10
+      - name: Save failing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: triangulate-failures
+          path: fuzz/artifacts/triangulate/
+          if-no-files-found: ignore
