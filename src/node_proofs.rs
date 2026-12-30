@@ -1,9 +1,10 @@
 //! Run with `cargo kani --harness node_proofs`.
 use super::*;
+use crate::node::node_offset;
 
 // No allocation or unwinding bound here: cover the entire encodable
 // index range, including the last node for which the byte offset fits.
-fn offset_round_trip<T: Float>() {
+fn offset_round_trip<T>() {
     let stride = core::mem::size_of::<Node<T>>();
     let index: usize = kani::any();
     let limit = u32::MAX as usize / stride;
@@ -18,10 +19,11 @@ fn offset_round_trip<T: Float>() {
 fn offsets() {
     offset_round_trip::<f32>();
     offset_round_trip::<f64>();
+    offset_round_trip::<i32>();
 }
 
-fn access<T: Float>() {
-    let mut buf: [Node<T>; 5] = core::array::from_fn(|i| Node::new(i as u32, [T::zero(); 2]));
+fn access<T: Copy + Default>() {
+    let mut buf: [Node<T>; 5] = core::array::from_fn(|i| Node::new(i as u32, [T::default(); 2]));
     let len: usize = kani::any();
     let i: usize = kani::any();
     kani::assume(2 <= len && len <= buf.len() && i > 0 && i < len);
@@ -47,37 +49,43 @@ fn access_f64() {
     access::<f64>();
 }
 
+#[kani::proof]
+#[kani::unwind(6)]
+fn access_i32() {
+    access::<i32>();
+}
+
 // Check the links with ordinary slice indexing, independently of node!.
-fn at<T: Float>(nodes: &[Node<T>], off: NodeOffset) -> &Node<T> {
+fn at<T>(nodes: &[Node<T>], off: NodeOffset) -> &Node<T> {
     let bytes = off.get() as usize;
     let stride = core::mem::size_of::<Node<T>>();
     assert_eq!(bytes % stride, 0);
     &nodes[bytes / stride]
 }
 
-fn check_links<T: Float>(nodes: &[Node<T>], i: usize) {
+fn check_links<T>(nodes: &[Node<T>], i: usize) {
     let off = node_offset::<Node<T>>(i);
     assert_eq!(at(nodes, nodes[i].prev_i).next_i, off);
     assert_eq!(at(nodes, nodes[i].next_i).prev_i, off);
 }
 
-fn ring<T: Float>(count: usize) -> Vec<Node<T>> {
+fn ring<T: Copy + Default>(count: usize) -> Vec<Node<T>> {
     let mut nodes = Vec::with_capacity(count + 1);
-    nodes.push(Node::new(0, [T::zero(); 2]));
+    nodes.push(Node::new(0, [T::default(); 2]));
     let mut last = None;
     for i in 1..=count {
-        last = Some(insert_node(&mut nodes, i as u32, [T::zero(); 2], last));
+        last = Some(insert_node(&mut nodes, i as u32, [T::default(); 2], last));
     }
     nodes
 }
 
-fn insert_remove<T: Float>() {
+fn insert_remove<T: Copy + Default>() {
     let mut nodes = ring::<T>(3);
     let after: usize = kani::any();
     kani::assume((1..=3).contains(&after));
     let saved = node_offset::<Node<T>>(after);
     let cap = nodes.capacity();
-    let new = insert_node(&mut nodes, 4, [T::zero(); 2], Some(saved));
+    let new = insert_node(&mut nodes, 4, [T::default(); 2], Some(saved));
     assert!(nodes.capacity() > cap);
     assert_eq!(at(&nodes, saved).next_i, new);
     assert_eq!(at(&nodes, new).index(), 4);
@@ -99,7 +107,7 @@ fn insert_remove<T: Float>() {
     }
 }
 
-fn split<T: Float>() {
+fn split<T: Copy + Default>() {
     let mut nodes = ring::<T>(4);
     let a: usize = kani::any();
     kani::assume((1..=4).contains(&a));
@@ -132,4 +140,11 @@ fn edits_f32() {
 fn edits_f64() {
     insert_remove::<f64>();
     split::<f64>();
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn edits_i32() {
+    insert_remove::<i32>();
+    split::<i32>();
 }

@@ -4,12 +4,15 @@
 //! floating-point rounding errors of [`crate::Earcut`].
 
 use alloc::vec::Vec;
-use core::{cmp::Ordering, num::NonZeroU32, ptr};
+use core::{cmp::Ordering, ptr};
 
 use crate::{
-    LINEAR_MAX_NODES, MODE_BLOCKED, MODE_FLAT, MODE_LINEAR, REFLEX_BLOCK_SHIFT, REFLEX_BLOCK_SIZE,
-    Z_ORDER_THRESHOLD, bbox_mask, node_offset,
+    INDEX_MASK, LINEAR_MAX_NODES, MODE_BLOCKED, MODE_FLAT, MODE_LINEAR, NodeOffset,
+    REFLEX_BLOCK_SHIFT, REFLEX_BLOCK_SIZE, Z_ORDER_THRESHOLD, bbox_mask, insert_node, node_idx,
+    remove_node, split_polygon,
 };
+
+type Node = crate::node::Node<i32>;
 
 /// Largest permitted absolute coordinate value on each axis.
 const MAX_ABS_COORD: i32 = 1 << 19;
@@ -160,25 +163,6 @@ fn signed_area(data: &[[i32; 2]]) -> i64 {
 /// Sentinel `shift` value signaling "no z-order hashing" for this run.
 const NO_HASH: u32 = u32::MAX;
 
-/// Byte offset (from `nodes` base pointer) of a `Node` in the `nodes` Vec.
-type NodeOffset = NonZeroU32;
-
-const STEINER_BIT: u32 = 1 << 31;
-const INDEX_MASK: u32 = !STEINER_BIT;
-
-struct Node {
-    /// vertex index in coordinates array (lower 31 bits) + steiner flag (bit 31)
-    i_steiner: u32,
-    /// hole block id during hole elimination; reflex index slot during ear clipping
-    z: i32,
-    /// vertex coordinates x
-    xy: [i32; 2],
-    /// previous vertex nodes in a polygon ring
-    prev_i: NodeOffset,
-    /// next vertex nodes in a polygon ring
-    next_i: NodeOffset,
-}
-
 const NOT_IN_REFLEX_INDEX: i32 = -1;
 
 #[inline(always)]
@@ -246,7 +230,7 @@ impl ReflexBlockIndex {
 
         let mut p_i = start_i;
         loop {
-            witnesses[node_idx(p_i)] = None;
+            witnesses[node_idx::<Node>(p_i)] = None;
             let p = node!(nodes, p_i);
             let prev = node!(nodes, p.prev_i);
             let next_i = p.next_i;
@@ -444,7 +428,7 @@ impl ReflexBlockIndex {
 
         let mut p_i = start_i;
         loop {
-            witnesses[node_idx(p_i)] = None;
+            witnesses[node_idx::<Node>(p_i)] = None;
             let p = node!(nodes, p_i);
             let prev = node!(nodes, p.prev_i);
             let next_i = p.next_i;
@@ -985,42 +969,6 @@ impl InputBbox {
     }
 }
 
-impl Node {
-    const PLACEHOLDER_OFFSET: NodeOffset =
-        NodeOffset::new(core::mem::size_of::<Self>() as u32).unwrap();
-
-    fn new(i: u32, xy: [i32; 2]) -> Self {
-        debug_assert!(i & STEINER_BIT == 0);
-        Self {
-            i_steiner: i,
-            xy,
-            prev_i: Self::PLACEHOLDER_OFFSET,
-            next_i: Self::PLACEHOLDER_OFFSET,
-            z: 0,
-        }
-    }
-
-    #[inline(always)]
-    fn index(&self) -> u32 {
-        self.i_steiner & INDEX_MASK
-    }
-
-    #[inline(always)]
-    fn is_steiner(&self) -> bool {
-        self.i_steiner & STEINER_BIT != 0
-    }
-
-    #[inline(always)]
-    fn set_steiner(&mut self) {
-        self.i_steiner |= STEINER_BIT;
-    }
-}
-
-#[inline(always)]
-fn node_idx(offset: NodeOffset) -> usize {
-    offset.get() as usize / core::mem::size_of::<Node>()
-}
-
 #[inline(always)]
 fn witness_still_blocks(nodes: &[Node], a: &Node, b: &Node, c: &Node, w_i: NodeOffset) -> bool {
     let w = node!(nodes, w_i);
@@ -1165,7 +1113,7 @@ fn earcut_linked_impl<N: Index, const MODE: u8>(
             if convex {
                 true
             } else if indexed {
-                let w_slot = node_idx(ear_i);
+                let w_slot = node_idx::<Node>(ear_i);
                 if let Some(w_i) = witnesses[w_slot]
                     && witness_still_blocks(nodes, prev, ear, next, w_i)
                 {
@@ -1978,66 +1926,6 @@ fn filter_points(
     }
 }
 
-/// link two polygon vertices with a bridge; if the vertices belong to the same ring, it splits polygon into two;
-/// if one belongs to the outer ring and another to a hole, it merges it into a single ring
-fn split_polygon(nodes: &mut Vec<Node>, a_i: NodeOffset, b_i: NodeOffset) -> NodeOffset {
-    debug_assert!(!nodes.is_empty());
-    let a2_i = node_offset::<Node>(nodes.len());
-    let b2_i = node_offset::<Node>(nodes.len() + 1);
-
-    let a = node_mut!(nodes, a_i);
-    let mut a2 = Node::new(a.index(), a.xy);
-    let an_i = a.next_i;
-    a.next_i = b_i;
-    a2.prev_i = b2_i;
-    a2.next_i = an_i;
-
-    let b = node_mut!(nodes, b_i);
-    let mut b2 = Node::new(b.index(), b.xy);
-    let bp_i = b.prev_i;
-    b.prev_i = a_i;
-    b2.next_i = a2_i;
-    b2.prev_i = bp_i;
-
-    node_mut!(nodes, an_i).prev_i = a2_i;
-    node_mut!(nodes, bp_i).next_i = b2_i;
-
-    nodes.extend([a2, b2]);
-
-    b2_i
-}
-
-/// create a node and optionally link it with previous one (in a circular doubly linked list)
-fn insert_node(
-    nodes: &mut Vec<Node>,
-    i: u32,
-    xy: [i32; 2],
-    last: Option<NodeOffset>,
-) -> NodeOffset {
-    let mut p = Node::new(i, xy);
-    let p_i = node_offset::<Node>(nodes.len());
-    match last {
-        Some(last_i) => {
-            let last = node_mut!(nodes, last_i);
-            let last_next_i = last.next_i;
-            (p.next_i, last.next_i) = (last_next_i, p_i);
-            p.prev_i = last_i;
-            node_mut!(nodes, last_next_i).prev_i = p_i;
-        }
-        None => {
-            (p.prev_i, p.next_i) = (p_i, p_i);
-        }
-    }
-    nodes.push(p);
-    p_i
-}
-
-#[inline(always)]
-fn remove_node(nodes: &mut [Node], prev_i: NodeOffset, next_i: NodeOffset) {
-    node_mut!(nodes, prev_i).next_i = next_i;
-    node_mut!(nodes, next_i).prev_i = prev_i;
-}
-
 #[inline]
 fn input_bbox(data: &[[i32; 2]]) -> InputBbox {
     let mut bbox = InputBbox::new(data[0]);
@@ -2803,17 +2691,5 @@ mod kani_proofs {
         assume_in_domain(p);
 
         let _ = point_in_bridge_triangle(hole, bridge, num, den, p);
-    }
-
-    #[kani::proof]
-    fn verify_node_offset_alignment_and_roundtrip() {
-        let stride = core::mem::size_of::<Node>();
-        let index: usize = kani::any();
-        kani::assume(index > 0 && index <= u32::MAX as usize / stride);
-
-        let off = node_offset::<Node>(index);
-        let bytes = off.get() as usize;
-        assert!(bytes.is_multiple_of(stride));
-        assert_eq!(bytes / stride, index);
     }
 }
